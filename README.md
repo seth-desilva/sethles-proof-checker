@@ -12,14 +12,18 @@ check", …). Runs on GitHub Actions every 15 minutes, and on demand.
    Actions cache. The first time, it fetches Mathlib's own prebuilt files and confirms every module is
    up to date (`lake build --no-build Mathlib`). Mathlib is never compiled here, and no uploaded code
    has run yet. After that the cache serves every check, so this job just looks it up.
-3. **check** gets one fresh VM per proof, with a read-only token and no secrets.
+3. **check** (in `check-one.yml`, called once per proof) gets one fresh VM per proof, with a
+   read-only token and no secrets.
    - `prepare.mjs` downloads the upload and checks its SHA-256 against the site's record. It
-     unpacks only the `.lean` files reachable from the main file's imports into a project of ours:
-     our `lakefile.toml` and `lean-toolchain`, the site library (`/knights/library/source.json`), and
+     unpacks the upload, laid out as uploaded (data files included), into a project of ours: our
+     `lakefile.toml` and `lean-toolchain`, the site library (`/knights/library/source.json`), and
      the challenge (`/knights/proof/<n>/challenge.lean`, the claim's statement with `sorry`, written
-     by the site from the stored claim). The upload's own lakefile and lock file are ignored.
-     Imports may come only from Lean, the site library, and one pinned Mathlib release. Nothing
-     uploaded runs in this step.
+     by the site from the stored claim). The modules are those reachable from the main file's imports,
+     each found in whichever source folder holds it. The upload's own lakefile is only read: for its
+     source folders, and for which libraries ask for `precompileModules` (their modules get it in
+     ours too, so `native_decide` checks run as native code, often hours faster). Its lock file is
+     ignored. Imports may come only from Lean, the site library, and one pinned Mathlib release.
+     Nothing uploaded runs in this step.
    - For a proof that imports Mathlib, `run.mjs` moves the restored Mathlib into the project and
      confirms every Mathlib module the proof imports is already built. If any isn't, the job fails
      and the proof waits for the next run, rather than compiling Mathlib.
@@ -27,9 +31,18 @@ check", …). Runs on GitHub Actions every 15 minutes, and on demand.
      which builds the upload inside a bubblewrap sandbox. The project is read-only there, `/tmp`
      and home are private, and there is no network. It then exports the proof terms, checks that
      each `rule_i` states exactly the challenge's theorem, allows only Lean's standard axioms, and
-     re-checks everything with Lean's kernel. The budget is 45 minutes per proof.
-4. **report** runs no uploaded code. It signs each result with `PROOF_CHECK_SECRET` (HMAC-SHA256)
-   and posts it to `/api/proofs/<n>/check`. The site records a result only for the file it was
+     re-checks everything with Lean's kernel. The budget is 3 hours per proof.
+   - If comparator stopped only on `native_decide` axioms, `native.mjs` finishes the check: the
+     upload's files may not mention `_native`, add declarations from a metaprogram, or declare
+     `@[implemented_by]`/`@[extern]` (comments and strings aside); the proof is exported again in
+     the sandbox; `NativeAudit.lean` (with the toolchain's own export parser) lists every axiom the
+     theorems rest on, each of which must be a standard one or a `native_decide` axiom stating
+     exactly `decide p = true`; and `leanchecker` replays the whole export in the kernel, in the
+     sandbox. Up to an hour each for the export and the replay.
+4. **report** (also in `check-one.yml`) starts as soon as that proof's check ends, on another fresh
+   VM that runs no uploaded code. It signs the result with `PROOF_CHECK_SECRET` (HMAC-SHA256) and
+   posts it to `/api/proofs/<n>/check`, so a run's results reach the site one by one, not when the
+   slowest check ends. The site records a result only for the file it was
    made from, and only once (the site owner can put a proof back in the queue).
 
 Uploaded text never reaches a shell or a workflow expression. The matrix carries only proof
@@ -38,7 +51,8 @@ numbers.
 | Result | Meaning |
 | --- | --- |
 | `verified` | Lean's kernel accepts every theorem, with only `propext`, `Quot.sound` and `Classical.choice`. |
-| `native` | The theorems state the claim exactly, but the proof rests on `native_decide`. Comparator can't permit those axioms, so the check stops there (phase 2 re-runs them). |
+| `native` with a count | Passed with `native_decide`: the theorems state the claim exactly, the kernel accepts everything, and the only axioms beyond the standard three are the N `native_decide` checks, which ran as compiled code when the proof was built. Trusts Lean's compiler. |
+| `native` without a count | It rests on `native_decide`, but its files rule out trusting those checks (see above). |
 | `rejected` | It doesn't build, doesn't state the claim, uses another axiom, or the kernel refuses it. |
 | `timeout` | Over the budget. |
 | `error` | The upload couldn't be set up (bad zip, unknown imports, main file missing, …). |
@@ -68,6 +82,6 @@ the Actions tab if that happens.
 
 ## Not yet
 
-- **`native_decide`** (phase 2): list each `_native` axiom from the trusted export, check that it
-  states exactly `decide p = true`, and re-evaluate `p` in the sandbox (lean/CLAIMS.md §4).
+- **Re-running `native_decide` checks** apart from the build, from the kernel-checked definitions
+  alone, so that nothing in the upload's build is trusted.
 - **`--paranoid`** (independent kernels): their binaries aren't in the toolchain download.

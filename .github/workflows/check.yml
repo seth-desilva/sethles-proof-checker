@@ -5,11 +5,11 @@
 #            checker/mathlib.json) is in the Actions cache: fetched once from
 #            Mathlib's own cache and confirmed complete, never compiled, and
 #            before any uploaded code runs. Checks restore it in a minute.
-#   check:  one fresh VM per proof, no secrets, read-only token: unpacks the
-#           upload into a project of ours and runs `lake comparator`, which
-#           builds it inside a bubblewrap sandbox. Writes one result file.
-#   report: runs no uploaded code. Signs each result with PROOF_CHECK_SECRET
-#           and posts it to the site.
+#   check:   per proof, check-one.yml: a check job (fresh VM, no secrets,
+#            read-only token) that runs `lake comparator` in a sandbox, then
+#            a report job (fresh VM, no uploaded code) that signs the result
+#            with PROOF_CHECK_SECRET and posts it to the site. Each proof's
+#            result goes up as soon as its own check ends.
 #
 # Uploaded text never reaches a shell: proof data travels in environment
 # variables and files, never in ${{ }} inside a run script.
@@ -80,13 +80,11 @@ jobs:
           key: mathlib-${{ hashFiles('checker/mathlib.json') }}-v1
 
   check:
+    name: 'proof #${{ matrix.proof.number }}'
     needs: [plan, mathlib]
     # Proofs without Mathlib go ahead even if the mathlib job failed; those
     # with it then stop (no built Mathlib) and wait for the next run.
     if: ${{ !cancelled() && needs.plan.outputs.any == 'true' }}
-    runs-on: ubuntu-24.04
-    # The budget per proof is in run.mjs (45 minutes); this covers setup too.
-    timeout-minutes: 75
     permissions:
       contents: read
     strategy:
@@ -94,60 +92,9 @@ jobs:
       max-parallel: 4
       matrix:
         proof: ${{ fromJSON(needs.plan.outputs.proofs) }}
-    env:
-      PROOF: ${{ toJSON(matrix.proof) }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Unpack the upload into a project
-        id: prepare
-        run: node checker/prepare.mjs
-      - name: Make room for Mathlib
-        if: steps.prepare.outputs.mathlib == 'true'
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - name: Restore the built Mathlib
-        if: steps.prepare.outputs.mathlib == 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.MATHLIB_CACHE_PATHS }}
-          key: mathlib-${{ hashFiles('checker/mathlib.json') }}-v1
-      - name: Install Lean and the sandbox
-        if: steps.prepare.outputs.ready == 'true'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap
-          # Ubuntu 24.04 limits unprivileged user namespaces, which bwrap needs.
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc true
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-            | sh -s -- -y --default-toolchain none --no-modify-path
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Check with lake comparator
-        if: steps.prepare.outputs.ready == 'true'
-        run: node checker/run.mjs
-      - uses: actions/upload-artifact@v4
-        with:
-          name: result-${{ matrix.proof.number }}
-          path: results/
-          if-no-files-found: ignore
-          retention-days: 30
-
-  report:
-    needs: [plan, mathlib, check]
-    # Report whatever finished, even if some checks failed to run.
-    if: always() && needs.plan.outputs.any == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: result-*
-          path: results/
-          merge-multiple: true
-      - name: Sign and send the results
-        run: node checker/report.mjs
-        env:
-          PROOF_CHECK_SECRET: ${{ secrets.PROOF_CHECK_SECRET }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    uses: ./.github/workflows/check-one.yml
+    with:
+      proof: ${{ toJSON(matrix.proof) }}
+    # Only check-one.yml's report job uses it; its check job has no secrets.
+    secrets:
+      PROOF_CHECK_SECRET: ${{ secrets.PROOF_CHECK_SECRET }}

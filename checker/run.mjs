@@ -13,6 +13,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { BUDGET_MINUTES, MATHLIB_BASE, summary, timed, writeResult } from './common.mjs';
 import { judge } from './judge.mjs';
+import { nativeTier } from './native.mjs';
 
 const meta = JSON.parse(readFileSync('work/meta.json', 'utf8'));
 
@@ -67,8 +68,14 @@ const run = await new Promise((done) => {
 });
 timed('lake comparator', t);
 
-const { status, note } = judge(run.status, run.stdout, BUDGET_MINUTES);
+let { status, note } = judge(run.status, run.stdout, BUDGET_MINUTES);
 console.log(run.stdout.slice(0, 20000));
-writeResult({ number: meta.number, sha256: meta.sha256, status, nativeChecks: null, note });
+// Stopped only on native_decide's axioms: the native_decide tier (native.mjs).
+let nativeChecks = null;
+if (status === 'native') {
+	const config = JSON.parse(readFileSync('work/comparator.json', 'utf8'));
+	({ status, note, nativeChecks } = nativeTier(config.theorem_names, config.solution_module));
+}
+writeResult({ number: meta.number, sha256: meta.sha256, status, nativeChecks, note });
 const firstLine = (note ?? '').split('\n')[0].slice(0, 200);
 summary(`proof #${meta.number}: ${status}${firstLine ? ` (${firstLine})` : ''}`);

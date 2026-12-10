@@ -1,0 +1,102 @@
+# One proof, called by check.yml once per waiting proof: check it, then report
+# its result at once. A run's results reach the site as each check ends, not
+# when the slowest one does.
+#
+#   check:  a fresh VM, no secrets, read-only token: unpacks the upload into a
+#           project of ours and runs `lake comparator`, which builds it inside
+#           a bubblewrap sandbox. Writes one result file.
+#   report: another fresh VM that runs no uploaded code. Signs the result with
+#           PROOF_CHECK_SECRET and posts it to the site.
+#
+# Uploaded text never reaches a shell: proof data travels in environment
+# variables and files, never in ${{ }} inside a run script. The input carries
+# only the proof's number.
+name: check one proof
+
+on:
+  workflow_call:
+    inputs:
+      proof:
+        description: 'The proof, as plan.mjs lists it: {"number": n}'
+        type: string
+        required: true
+    secrets:
+      PROOF_CHECK_SECRET:
+        required: true
+
+permissions: {}
+
+env:
+  SITE: https://sethl.es
+  # The built Mathlib project. Keep this and the cache key below the same as in
+  # check.yml, whose mathlib job saves it.
+  MATHLIB_CACHE_PATHS: ~/mathlib-base
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    # comparator's budget is in common.mjs (3 hours), the native_decide tier's in
+    # native.mjs (two steps of an hour at most); this covers setup too. Under
+    # GitHub's 6-hour limit per job.
+    timeout-minutes: 340
+    permissions:
+      contents: read
+    env:
+      PROOF: ${{ inputs.proof }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack the upload into a project
+        id: prepare
+        run: node checker/prepare.mjs
+      - name: Make room for Mathlib
+        if: steps.prepare.outputs.mathlib == 'true'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Restore the built Mathlib
+        if: steps.prepare.outputs.mathlib == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.MATHLIB_CACHE_PATHS }}
+          key: mathlib-${{ hashFiles('checker/mathlib.json') }}-v1
+      - name: Install Lean and the sandbox
+        if: steps.prepare.outputs.ready == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          # Ubuntu 24.04 limits unprivileged user namespaces, which bwrap needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc true
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check with lake comparator
+        if: steps.prepare.outputs.ready == 'true'
+        run: node checker/run.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ fromJSON(inputs.proof).number }}
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    needs: check
+    # Report the result if the check wrote one, even if the job then failed.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      # A pattern rather than a name: no result (the check failed to run) is
+      # not an error here; report.mjs then says so and posts nothing.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-${{ fromJSON(inputs.proof).number }}
+          path: results/
+          merge-multiple: true
+      - name: Sign and send the result
+        run: node checker/report.mjs
+        env:
+          PROOF_CHECK_SECRET: ${{ secrets.PROOF_CHECK_SECRET }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

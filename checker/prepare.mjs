@@ -10,7 +10,7 @@ import { inflateRawSync } from 'node:zlib';
 import { get, MATHLIB_REQUIRE, output, STANDARD_AXIOMS, thisProof, TOOLCHAIN, writeResult } from './common.mjs';
 
 const LIMITS = {
-	fileBytes: 64 * 1024 * 1024, // the upload itself
+	uploadBytes: 64 * 1024 * 1024, // the upload itself
 	entries: 5000,
 	fileBytes: 64 * 1024 * 1024, // one file, unpacked
 	totalBytes: 256 * 1024 * 1024, // all of them
@@ -122,7 +122,8 @@ function importsOf(text) {
 function unpack(proof, bytes) {
 	if (proof.kind === 'lean') {
 		decodeText('the file', bytes);
-		return resolveModules(new Map([['Solution.lean', bytes]]), 'Solution.lean', []);
+		const project = resolveModules(new Map([['Solution.lean', bytes]]), 'Solution.lean', []);
+		return { ...project, native: new Set() };
 	}
 	const entries = zipEntries(bytes);
 	for (const e of entries)
@@ -177,17 +178,121 @@ function unpack(proof, bytes) {
 		files.set(rel, zipRead(bytes, e, LIMITS.fileBytes));
 	}
 
-	// Source folders the upload's lakefiles name (read as text, never run).
+	// Source folders the upload's lakefiles name, and their libraries (read as
+	// text, never run). The project's own lakefile first, then deeper ones.
 	const hints = [];
-	for (const e of usable.filter((x) => isLakefile(x.name) && x.name.startsWith(root))) {
+	const libs = [];
+	const lakefiles = usable
+		.filter((x) => isLakefile(x.name) && x.name.startsWith(root))
+		.sort((x, y) => x.name.split('/').length - y.name.split('/').length || x.name.localeCompare(y.name));
+	for (const e of lakefiles) {
 		const dir = e.name.slice(root.length, e.name.lastIndexOf('/') + 1);
 		const text = zipRead(bytes, e, 64 * 1024).toString('utf8');
 		for (const m of text.matchAll(/srcDir\s*(?:=|:=)\s*"([^"]*)"/g)) {
 			const src = m[1].replace(/^\.\/?/, '').replace(/\/+$/, '');
 			if (!src.split('/').includes('..')) hints.push(dir + (src ? src + '/' : ''));
 		}
+		libs.push(...(e.name.endsWith('.toml') ? tomlLibs(text) : leanLibs(text)));
 	}
-	return resolveModules(files, mainPath.slice(root.length), hints);
+	const project = resolveModules(files, mainPath.slice(root.length), hints);
+	return { ...project, native: precompiled(project.modules, libs) };
+}
+
+/**
+ * The libraries a lakefile.toml declares: name, roots, globs, and whether
+ * it asks for precompileModules. A small reader for the forms lakefiles use
+ * (strings, booleans, arrays of strings); anything else is ignored.
+ */
+function tomlLibs(text) {
+	const libs = [];
+	let lib = null;
+	const lines = text.split('\n');
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i].trim();
+		if (/^\[\[\s*lean_lib\s*\]\]/.test(line)) {
+			libs.push((lib = { name: null, roots: null, globs: null, precompile: false }));
+			continue;
+		}
+		if (line.startsWith('[')) {
+			lib = null;
+			continue;
+		}
+		const m = /^([A-Za-z_]+)\s*=\s*(.*)$/.exec(line);
+		if (!lib || !m) continue;
+		let value = m[2];
+		// An array may run over several lines.
+		while (value.startsWith('[') && !/\]\s*(#.*)?$/.test(value) && i + 1 < lines.length)
+			value += ' ' + lines[++i].trim();
+		const strings = [...value.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => x[1]);
+		if (m[1] === 'name') lib.name = strings[0] ?? null;
+		else if (m[1] === 'roots') lib.roots = strings;
+		else if (m[1] === 'globs') lib.globs = strings;
+		else if (m[1] === 'precompileModules') lib.precompile = /^true\b/.test(value);
+	}
+	return libs.filter((l) => l.name);
+}
+
+/** The same, from a lakefile.lean, by its usual shapes (`lean_lib X where …`). */
+function leanLibs(text) {
+	const libs = [];
+	const name = (n) => n.replace(/[«»]/g, '');
+	const decls = [
+		...text.matchAll(
+			/^\s*(?:@\[[^\]]*\]\s*)?(lean_lib|lean_exe|require|package|target|extern_lib|input_file|input_dir)\b/gm
+		)
+	];
+	for (const [i, d] of decls.entries()) {
+		if (d[1] !== 'lean_lib') continue;
+		const body = text.slice(d.index, decls[i + 1]?.index ?? text.length);
+		const head = /lean_lib\s+(«[^»]+»|[\w.']+)/.exec(body);
+		if (!head) continue;
+		const roots = /\broots\s*:=\s*#\[([^\]]*)\]/.exec(body);
+		const globs = /\bglobs\s*:=\s*#\[([^\]]*)\]/.exec(body);
+		libs.push({
+			name: name(head[1]),
+			roots: roots ? [...roots[1].matchAll(/`(«[^»]+»|[\w.']+)/g)].map((x) => name(x[1])) : null,
+			globs: globs
+				? [...globs[1].matchAll(/\.(one|submodules|andSubmodules)\s+`(«[^»]+»|[\w.']+)/g)].map(
+						([, kind, n]) => name(n) + (kind === 'one' ? '' : kind === 'submodules' ? '.+' : '.*')
+					)
+				: null,
+			precompile: /\bprecompileModules\s*:=\s*true\b/.test(body)
+		});
+	}
+	return libs;
+}
+
+/**
+ * The upload's modules to compile to native code, as its lakefile asks
+ * (precompileModules): checks that `native_decide` runs are then native
+ * code rather than interpreted, often hours faster. A module belongs to the
+ * first library that claims it, as in Lake: one of its roots or a module under
+ * one, or one its globs match (`X`, `X.+` below X, `X.*` X and below).
+ * What those modules import from the upload is compiled too, since native
+ * code links against it. Only speed changes: the same code, in the sandbox.
+ */
+function precompiled(modules, libs) {
+	const claims = (lib, m) =>
+		(lib.roots ?? [lib.name]).some((r) => m === r || m.startsWith(r + '.')) ||
+		(lib.globs ?? []).some((g) =>
+			g.endsWith('.+')
+				? m.startsWith(g.slice(0, -1))
+				: g.endsWith('.*')
+					? m === g.slice(0, -2) || m.startsWith(g.slice(0, -1))
+					: m === g
+		);
+	const native = new Set(
+		modules.filter((m) => libs.find((lib) => claims(lib, m.module))?.precompile).map((m) => m.module)
+	);
+	const byName = new Map(modules.map((m) => [m.module, m]));
+	const queue = [...native];
+	while (queue.length)
+		for (const imp of byName.get(queue.shift())?.imports ?? [])
+			if (!native.has(imp)) {
+				native.add(imp);
+				queue.push(imp);
+			}
+	return native;
 }
 
 function decodeText(name, bytes) {
@@ -221,7 +326,8 @@ function resolveModules(files, mainPath, hints) {
 		if (RESERVED.has(module.split('.')[0]))
 			refuse(`its module ${module} takes a name the checker needs (${module.split('.')[0]})`);
 		if (byName.has(module)) refuse(`two files are both module ${module}`);
-		modules.set(path, { root, module });
+		const local = [];
+		modules.set(path, { root, module, imports: local });
 		byName.set(module, path);
 		if (modules.size > LIMITS.modules) refuse(`more than ${LIMITS.modules} modules`);
 		for (const imp of importsOf(decodeText(path, files.get(path)))) {
@@ -244,6 +350,7 @@ function resolveModules(files, mainPath, hints) {
 			if (!found.length)
 				refuse(`it imports ${imp}, which is neither in the zip nor Lean, the site library or Mathlib`);
 			if (!pick) refuse(`it imports ${imp}, which several files could be (${found.join(', ')})`);
+			local.push(imp);
 			queue.push([pick, pick.slice(0, pick.length - want.length)]);
 		}
 	}
@@ -258,9 +365,17 @@ function resolveModules(files, mainPath, hints) {
 
 // --- the project ------------------------------------------------------------
 
-/** Our lakefile: the site library, the challenge, and one library per source folder of the upload's. */
-function lakefile(mathlib, modules) {
-	const roots = [...new Set(modules.map((m) => m.root))].sort();
+/**
+ * Our lakefile: the site library, the challenge, and the upload's modules,
+ * one library per source folder, split by whether they are precompiled.
+ */
+function lakefile(mathlib, modules, native) {
+	const groups = new Map();
+	for (const m of modules) {
+		const key = JSON.stringify([m.root, native.has(m.module)]);
+		if (!groups.has(key)) groups.set(key, []);
+		groups.get(key).push(m.module);
+	}
 	return [
 		'name = "proof_check"',
 		'',
@@ -271,16 +386,20 @@ function lakefile(mathlib, modules) {
 		'[[lean_lib]]',
 		'name = "Challenge"',
 		'',
-		...roots.flatMap((root, i) => [
-			'[[lean_lib]]',
-			`name = "Solution${i}"`,
-			`srcDir = ${JSON.stringify(('upload/' + root).replace(/\/$/, ''))}`,
-			`roots = [${modules
-				.filter((m) => m.root === root)
-				.map((m) => JSON.stringify(m.module))
-				.join(', ')}]`,
-			''
-		])
+		...[...groups.keys()].sort().flatMap((key, i) => {
+			const [root, precompile] = JSON.parse(key);
+			return [
+				'[[lean_lib]]',
+				`name = "Solution${i}"`,
+				`srcDir = ${JSON.stringify(('upload/' + root).replace(/\/$/, ''))}`,
+				`roots = [${groups
+					.get(key)
+					.map((m) => JSON.stringify(m))
+					.join(', ')}]`,
+				...(precompile ? ['precompileModules = true'] : []),
+				''
+			];
+		})
 	].join('\n');
 }
 
@@ -305,7 +424,7 @@ if (sha256 !== proof.sha256)
 	throw new Error(`proof #${proof.number}: the file's SHA-256 isn't the one the site recorded`);
 
 try {
-	if (bytes.length > LIMITS.fileBytes) refuse('the upload is over 64 MB');
+	if (bytes.length > LIMITS.uploadBytes) refuse('the upload is over 64 MB');
 	if (proof.library !== library.library)
 		refuse(
 			`written against ${proof.library}, but the site library is now ${library.library}; the statement may differ`
@@ -313,11 +432,11 @@ try {
 	const challenge = await get(proof.challenge, 'text');
 	const theorems = [...challenge.matchAll(/^theorem\s+(rule_\d+)\b/gm)].map((m) => m[1]);
 	if (!theorems.length) throw new Error(`proof #${proof.number}: the challenge has no theorems`);
-	const { files, modules, main, mathlib, mathlibImports } = unpack(proof, bytes);
+	const { files, modules, main, mathlib, mathlibImports, native } = unpack(proof, bytes);
 
 	rmSync('work', { recursive: true, force: true });
 	write('work/lean-toolchain', TOOLCHAIN + '\n');
-	write('work/lakefile.toml', lakefile(mathlib, modules));
+	write('work/lakefile.toml', lakefile(mathlib, modules, native));
 	write('work/Challenge.lean', challenge);
 	for (const [path, text] of Object.entries(library.files)) {
 		if (!/^Knights(\/[A-Za-z0-9_]+)*\.lean$/.test(path))
@@ -347,11 +466,12 @@ try {
 			main,
 			mathlib,
 			mathlibImports,
-			modules: modules.map((m) => m.module)
+			modules: modules.map((m) => m.module),
+			precompiled: [...native].sort()
 		}) + '\n'
 	);
 	console.log(
-		`proof #${proof.number}: ${modules.length} module(s) in ${new Set(modules.map((m) => m.root)).size} source folder(s), ${files.size} file(s), main ${main}, theorems ${theorems.join(', ')}${mathlib ? ', with Mathlib' : ''}`
+		`proof #${proof.number}: ${modules.length} module(s) in ${new Set(modules.map((m) => m.root)).size} source folder(s), ${files.size} file(s), main ${main}, theorems ${theorems.join(', ')}${mathlib ? ', with Mathlib' : ''}${native.size ? `, ${native.size} precompiled as its lakefile asks` : ''}`
 	);
 	output('ready', 'true');
 	output('mathlib', mathlib ? 'true' : 'false');

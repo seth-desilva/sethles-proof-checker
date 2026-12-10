@@ -42,8 +42,12 @@ export function timed(label, startMs) {
 /** Lean's standard axioms: the only ones a proof may use (lean/CLAIMS.md §4). */
 export const STANDARD_AXIOMS = ['propext', 'Quot.sound', 'Classical.choice'];
 
-/** Minutes a proof's check may take before it counts as too slow. */
-export const BUDGET_MINUTES = 45;
+/**
+ * Minutes comparator may take on a proof before it counts as too slow. The
+ * native_decide tier adds up to two hours more (native.mjs); with setup, it
+ * all fits in the job's limit in check.yml (GitHub's own is 6 hours).
+ */
+export const BUDGET_MINUTES = 180;
 
 /** What did the checking, for the site's records. */
 export const CHECKER = `proof-checker ${(process.env.GITHUB_SHA ?? 'local').slice(0, 7)}, ${TOOLCHAIN.split(':')[1]}`;
