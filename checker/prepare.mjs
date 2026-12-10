@@ -7,13 +7,13 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
-import { get, MATHLIB, output, STANDARD_AXIOMS, thisProof, TOOLCHAIN, writeResult } from './common.mjs';
+import { get, MATHLIB_REQUIRE, output, STANDARD_AXIOMS, thisProof, TOOLCHAIN, writeResult } from './common.mjs';
 
 const LIMITS = {
 	fileBytes: 64 * 1024 * 1024, // the upload itself
 	entries: 5000,
-	leanBytes: 4 * 1024 * 1024, // one .lean file
-	totalLeanBytes: 32 * 1024 * 1024,
+	fileBytes: 64 * 1024 * 1024, // one file, unpacked
+	totalBytes: 256 * 1024 * 1024, // all of them
 	modules: 500
 };
 
@@ -111,144 +111,176 @@ function importsOf(text) {
 }
 
 /**
- * The upload's modules, as module name -> source, reachable from its main
- * file, with the main module's name and whether it needs Mathlib.
+ * The upload as a project, laid out as uploaded (data files included: Lean
+ * code may read them while it builds), with the modules reachable from its
+ * main file. Each module is found under whichever source folder holds it, so
+ * a project with several (one per library, or a srcDir) works as it is.
+ *
+ * Returns { files: Map(path -> bytes), modules: [{ path, root, module }],
+ * main, mathlibImports }; paths are relative to the project's root.
  */
-function solutionModules(proof, bytes) {
+function unpack(proof, bytes) {
 	if (proof.kind === 'lean') {
-		const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-		return fromFiles(new Map([['Solution.lean', text]]), 'Solution.lean', ['']);
+		decodeText('the file', bytes);
+		return resolveModules(new Map([['Solution.lean', bytes]]), 'Solution.lean', []);
 	}
 	const entries = zipEntries(bytes);
-	const skip = /(^|\/)(\.lake|lake-packages|\.git|__MACOSX)\//;
-	for (const e of entries) {
+	for (const e of entries)
 		if (e.name.startsWith('/') || e.name.includes('\\') || e.name.split('/').includes('..'))
 			refuse(`the zip has an unsafe path: ${JSON.stringify(e.name)}`);
-	}
-	const lean = entries.filter(
-		(e) => e.name.endsWith('.lean') && !skip.test(e.name) && !/(^|\/)lakefile\.lean$/.test(e.name)
-	);
+	const skip = /(^|\/)(\.lake|lake-packages|\.git|\.github|__MACOSX)\//;
+	const isLakefile = (n) => /(^|\/)lakefile\.(toml|lean)$/.test(n);
+	const usable = entries.filter((e) => !e.name.endsWith('/') && !skip.test(e.name));
+	const lean = usable.filter((e) => e.name.endsWith('.lean') && !isLakefile(e.name));
 	if (!lean.length) refuse('the zip has no .lean files');
-	let total = 0;
-	const texts = new Map();
-	const decoder = new TextDecoder('utf-8', { fatal: true });
-	const read = (e) => {
-		total += e.size;
-		if (total > LIMITS.totalLeanBytes) refuse('the .lean files come to more than 32 MB');
-		try {
-			return decoder.decode(zipRead(bytes, e, LIMITS.leanBytes));
-		} catch (err) {
-			if (err instanceof Refusal) throw err;
-			refuse(`${e.name} isn't UTF-8 text`);
-		}
-	};
-	for (const e of lean) texts.set(e.name, read(e));
 
-	// The main file: as named on upload (a path, a file name or a module name).
+	// The main file, as named on upload (a path, a file name or a module
+	// name): an exact path first, else the one file ending that way.
 	let main = (proof.mainFile ?? '').trim().replace(/^\.\//, '');
 	if (main && !main.endsWith('.lean') && /^[\w.']+$/.test(main)) main = toPath(main);
-	let found;
+	let mainPath;
 	if (main) {
-		found = [...texts.keys()].filter((n) => n === main || n.endsWith('/' + main));
+		const exact = lean.filter((e) => e.name === main);
+		const ends = lean.filter((e) => e.name.endsWith('/' + main));
+		const found = exact.length ? exact : ends;
 		if (!found.length) refuse(`the main file, ${main}, isn't in the zip`);
 		if (found.length > 1)
-			refuse(`${main} matches several files (${found.join(', ')}); name it with its folder`);
+			refuse(`${main} matches several files (${found.map((e) => e.name).join(', ')}); name it with its folder`);
+		mainPath = found[0].name;
 	} else {
-		found = [...texts.keys()].filter((n) => /^theorem\s+rule_1\b/m.test(texts.get(n)));
-		if (found.length !== 1)
-			refuse('no main file was named, and not exactly one file states rule_1');
+		const found = lean.filter((e) =>
+			/^theorem\s+rule_1\b/m.test(decodeText(e.name, zipRead(bytes, e, LIMITS.fileBytes)))
+		);
+		if (found.length !== 1) refuse('no main file was named, and not exactly one file states rule_1');
+		mainPath = found[0].name;
 	}
-	const mainPath = found[0];
 
-	// Where module names start: the upload's lakefile's srcDir if it says
-	// (read as text, never run), else the main file's folder or one above it.
-	const roots = [];
-	for (const e of entries) {
-		const m = e.name.match(/^(.*?)lakefile\.(toml|lean)$/);
-		if (!m || skip.test(e.name) || !mainPath.startsWith(m[1])) continue;
-		const text = zipRead(bytes, e, 64 * 1024).toString('utf8');
-		const src =
-			m[2] === 'toml'
-				? text.split(/^\s*\[/m)[0].match(/^\s*srcDir\s*=\s*"([^"]*)"/m)?.[1]
-				: text.match(/srcDir\s*:=\s*"([^"]*)"/)?.[1];
-		if (src && !src.split('/').includes('..'))
-			roots.push(m[1] + src.replace(/^\.\/?/, '').replace(/\/?$/, '/').replace(/^\/$/, ''));
-		roots.push(m[1]);
+	// The project's root: the deepest lakefile's folder above the main file,
+	// else a single top folder everything sits in, else the zip's top.
+	const lakeDirs = usable
+		.filter((e) => isLakefile(e.name))
+		.map((e) => e.name.slice(0, e.name.lastIndexOf('/') + 1))
+		.filter((d) => mainPath.startsWith(d))
+		.sort((x, y) => y.length - x.length);
+	const tops = new Set(usable.map((e) => (e.name.includes('/') ? e.name.split('/')[0] + '/' : '')));
+	const root = lakeDirs[0] ?? (tops.size === 1 && !tops.has('') ? [...tops][0] : '');
+
+	// Its files, minus its own build setup (ours replaces it).
+	const files = new Map();
+	let total = 0;
+	for (const e of usable) {
+		if (!e.name.startsWith(root)) continue;
+		const rel = e.name.slice(root.length);
+		if (isLakefile(rel) || /(^|\/)(lake-manifest\.json|lean-toolchain)$/.test(rel)) continue;
+		total += e.size;
+		if (total > LIMITS.totalBytes) refuse(`the project comes to more than ${LIMITS.totalBytes >> 20} MB`);
+		files.set(rel, zipRead(bytes, e, LIMITS.fileBytes));
 	}
-	const parts = mainPath.split('/').slice(0, -1);
-	for (let i = parts.length; i >= 0; i--) roots.push(parts.slice(0, i).map((p) => p + '/').join(''));
-	return fromFiles(texts, mainPath, [...new Set(roots)]);
+
+	// Source folders the upload's lakefiles name (read as text, never run).
+	const hints = [];
+	for (const e of usable.filter((x) => isLakefile(x.name) && x.name.startsWith(root))) {
+		const dir = e.name.slice(root.length, e.name.lastIndexOf('/') + 1);
+		const text = zipRead(bytes, e, 64 * 1024).toString('utf8');
+		for (const m of text.matchAll(/srcDir\s*(?:=|:=)\s*"([^"]*)"/g)) {
+			const src = m[1].replace(/^\.\/?/, '').replace(/\/+$/, '');
+			if (!src.split('/').includes('..')) hints.push(dir + (src ? src + '/' : ''));
+		}
+	}
+	return resolveModules(files, mainPath.slice(root.length), hints);
 }
 
-/** The first module root under which the main file's imports all resolve. */
-function fromFiles(texts, mainPath, roots) {
-	let lastMissing = null;
-	for (const root of roots) {
-		if (!mainPath.startsWith(root)) continue;
-		const modules = new Map();
-		let mathlib = false;
-		const queue = [mainPath];
-		let ok = true;
-		while (queue.length && ok) {
-			const path = queue.shift();
-			const module = toModule(path.slice(root.length));
-			if (modules.has(module)) continue;
-			if (!validModule(module))
-				refuse(`${path} doesn't name a Lean module the checker accepts (letters, digits, _ and ')`);
-			modules.set(module, texts.get(path));
-			if (modules.size > LIMITS.modules) refuse(`more than ${LIMITS.modules} modules`);
-			for (const imp of importsOf(texts.get(path))) {
-				const top = imp.split('.')[0];
-				if (top === 'Knights' || TOOLCHAIN_ROOTS.has(top)) continue;
-				if (MATHLIB_ROOTS.has(top)) {
-					mathlib = true;
-					continue;
-				}
-				const local = root + toPath(imp);
-				if (!texts.has(local)) {
-					lastMissing = imp;
-					ok = false;
-					break;
-				}
-				queue.push(local);
-			}
-		}
-		if (!ok) continue;
-		for (const m of modules.keys())
-			if (RESERVED.has(m.split('.')[0]))
-				refuse(`its module ${m} takes a name the checker needs (${m.split('.')[0]})`);
-		return { modules, main: toModule(mainPath.slice(root.length)), mathlib };
+function decodeText(name, bytes) {
+	try {
+		return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+	} catch {
+		refuse(`${name} isn't UTF-8 text`);
 	}
-	refuse(
-		`it imports ${lastMissing}, which is neither in the zip nor Lean, the site library or Mathlib`
-	);
+}
+
+/** The modules reachable from the main file, each with its source folder. */
+function resolveModules(files, mainPath, hints) {
+	const leanPaths = [...files.keys()].filter((p) => p.endsWith('.lean'));
+	// The main file's folder: a named source folder above it, else its own.
+	const mainRoot =
+		hints.filter((h) => mainPath.startsWith(h)).sort((x, y) => y.length - x.length)[0] ??
+		mainPath.slice(0, mainPath.lastIndexOf('/') + 1);
+	const modules = new Map(); // path -> { root, module }
+	const byName = new Map(); // module -> path
+	const mathlibImports = new Set();
+	const queue = [[mainPath, mainRoot]];
+	while (queue.length) {
+		const [path, root] = queue.shift();
+		const module = toModule(path.slice(root.length));
+		if (modules.has(path)) {
+			if (modules.get(path).module !== module) refuse(`${path} is imported under two names`);
+			continue;
+		}
+		if (!validModule(module))
+			refuse(`${path} doesn't name a Lean module the checker accepts (letters, digits, _ and ')`);
+		if (RESERVED.has(module.split('.')[0]))
+			refuse(`its module ${module} takes a name the checker needs (${module.split('.')[0]})`);
+		if (byName.has(module)) refuse(`two files are both module ${module}`);
+		modules.set(path, { root, module });
+		byName.set(module, path);
+		if (modules.size > LIMITS.modules) refuse(`more than ${LIMITS.modules} modules`);
+		for (const imp of importsOf(decodeText(path, files.get(path)))) {
+			const top = imp.split('.')[0];
+			if (top === 'Knights' || TOOLCHAIN_ROOTS.has(top)) continue;
+			if (MATHLIB_ROOTS.has(top)) {
+				mathlibImports.add(imp);
+				continue;
+			}
+			const want = toPath(imp);
+			const found = leanPaths.filter((p) => p === want || p.endsWith('/' + want));
+			// Several candidates: the importer's own folder, then a named one.
+			const pick =
+				found.length === 1
+					? found[0]
+					: (found.find((p) => p === root + want) ??
+						(found.filter((p) => hints.some((h) => p === h + want)).length === 1
+							? found.find((p) => hints.some((h) => p === h + want))
+							: null));
+			if (!found.length)
+				refuse(`it imports ${imp}, which is neither in the zip nor Lean, the site library or Mathlib`);
+			if (!pick) refuse(`it imports ${imp}, which several files could be (${found.join(', ')})`);
+			queue.push([pick, pick.slice(0, pick.length - want.length)]);
+		}
+	}
+	return {
+		files,
+		modules: [...modules].map(([path, m]) => ({ path, ...m })),
+		main: modules.get(mainPath).module,
+		mathlib: mathlibImports.size > 0,
+		mathlibImports: [...mathlibImports].sort()
+	};
 }
 
 // --- the project ------------------------------------------------------------
 
-function lakefile(mathlib, solutionRoots) {
+/** Our lakefile: the site library, the challenge, and one library per source folder of the upload's. */
+function lakefile(mathlib, modules) {
+	const roots = [...new Set(modules.map((m) => m.root))].sort();
 	return [
 		'name = "proof_check"',
 		'',
-		...(mathlib
-			? [
-					'[[require]]',
-					'name = "mathlib"',
-					`git = "${MATHLIB.git}"`,
-					`rev = "${MATHLIB.rev}" # ${MATHLIB.tag}`,
-					''
-				]
-			: []),
+		...(mathlib ? [...MATHLIB_REQUIRE, ''] : []),
 		'[[lean_lib]]',
 		'name = "Knights"',
 		'',
 		'[[lean_lib]]',
 		'name = "Challenge"',
 		'',
-		'[[lean_lib]]',
-		'name = "Solution"',
-		`roots = [${solutionRoots.map((r) => JSON.stringify(r)).join(', ')}]`,
-		''
+		...roots.flatMap((root, i) => [
+			'[[lean_lib]]',
+			`name = "Solution${i}"`,
+			`srcDir = ${JSON.stringify(('upload/' + root).replace(/\/$/, ''))}`,
+			`roots = [${modules
+				.filter((m) => m.root === root)
+				.map((m) => JSON.stringify(m.module))
+				.join(', ')}]`,
+			''
+		])
 	].join('\n');
 }
 
@@ -281,18 +313,19 @@ try {
 	const challenge = await get(proof.challenge, 'text');
 	const theorems = [...challenge.matchAll(/^theorem\s+(rule_\d+)\b/gm)].map((m) => m[1]);
 	if (!theorems.length) throw new Error(`proof #${proof.number}: the challenge has no theorems`);
-	const { modules, main, mathlib } = solutionModules(proof, bytes);
+	const { files, modules, main, mathlib, mathlibImports } = unpack(proof, bytes);
 
 	rmSync('work', { recursive: true, force: true });
 	write('work/lean-toolchain', TOOLCHAIN + '\n');
-	write('work/lakefile.toml', lakefile(mathlib, [...modules.keys()]));
+	write('work/lakefile.toml', lakefile(mathlib, modules));
 	write('work/Challenge.lean', challenge);
 	for (const [path, text] of Object.entries(library.files)) {
 		if (!/^Knights(\/[A-Za-z0-9_]+)*\.lean$/.test(path))
 			throw new Error(`unexpected library file ${path}`);
 		write(`work/${path}`, text);
 	}
-	for (const [module, text] of modules) write(`work/${toPath(module)}`, text);
+	// The upload, as laid out (its own build setup left out), under upload/.
+	for (const [path, data] of files) write(`work/upload/${path}`, data);
 	write(
 		'work/comparator.json',
 		JSON.stringify(
@@ -308,13 +341,20 @@ try {
 	);
 	write(
 		'work/meta.json',
-		JSON.stringify({ number: proof.number, sha256, main, mathlib, modules: [...modules.keys()] }) +
-			'\n'
+		JSON.stringify({
+			number: proof.number,
+			sha256,
+			main,
+			mathlib,
+			mathlibImports,
+			modules: modules.map((m) => m.module)
+		}) + '\n'
 	);
 	console.log(
-		`proof #${proof.number}: ${modules.size} module(s), main ${main}, theorems ${theorems.join(', ')}${mathlib ? ', with Mathlib' : ''}`
+		`proof #${proof.number}: ${modules.length} module(s) in ${new Set(modules.map((m) => m.root)).size} source folder(s), ${files.size} file(s), main ${main}, theorems ${theorems.join(', ')}${mathlib ? ', with Mathlib' : ''}`
 	);
 	output('ready', 'true');
+	output('mathlib', mathlib ? 'true' : 'false');
 } catch (err) {
 	if (!(err instanceof Refusal)) throw err;
 	writeResult({ number: proof.number, sha256, status: 'error', nativeChecks: null, note: err.message });

@@ -6,12 +6,38 @@ export const SITE = (process.env.SITE ?? 'https://sethl.es').replace(/\/$/, '');
 /** The toolchain every proof is built with: the site library's. */
 export const TOOLCHAIN = readFileSync(new URL('../lean-toolchain', import.meta.url), 'utf8').trim();
 
-/** The one Mathlib release proofs may use: the one tagged for the toolchain, pinned by commit. */
-export const MATHLIB = {
-	git: 'https://github.com/leanprover-community/mathlib4',
-	tag: 'v4.37.0-rc1',
-	rev: '31ce06eaadf4a200c0e1407c5f10953cf606b8f8'
-};
+/**
+ * The one Mathlib release proofs may use: the one tagged for the toolchain,
+ * pinned by commit (mathlib.json, which also keys the workflow's cache).
+ */
+export const MATHLIB = JSON.parse(readFileSync(new URL('./mathlib.json', import.meta.url), 'utf8'));
+
+/**
+ * A project holding nothing but a built Mathlib (mathlib.mjs makes it, the
+ * workflow caches it). Outside every proof's project, so no sandboxed build
+ * can reach it; each check copies its packages.
+ */
+export const MATHLIB_BASE = process.env.MATHLIB_BASE ?? `${process.env.HOME}/mathlib-base`;
+
+/** The lakefile lines that require that Mathlib (the same in the base and every proof). */
+export const MATHLIB_REQUIRE = [
+	'[[require]]',
+	'name = "mathlib"',
+	`git = "${MATHLIB.git}"`,
+	`rev = "${MATHLIB.rev}" # ${MATHLIB.tag}`
+];
+
+/** A line on the run's summary page (and in the log). */
+export function summary(line) {
+	console.log(line);
+	if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${line}
+`);
+}
+
+/** Note how long a step took, in the log and on the run's summary page. */
+export function timed(label, startMs) {
+	summary(`${label}: ${((Date.now() - startMs) / 1000).toFixed(0)} s`);
+}
 
 /** Lean's standard axioms: the only ones a proof may use (lean/CLAIMS.md §4). */
 export const STANDARD_AXIOMS = ['propext', 'Quot.sound', 'Classical.choice'];

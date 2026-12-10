@@ -1,6 +1,10 @@
 # Checks the Lean proofs uploaded to sethl.es, and reports the results.
 #
-#   plan:   lists the proofs waiting for a check (the site's pending.json).
+#   plan:    lists the proofs waiting for a check (the site's pending.json).
+#   mathlib: makes sure a built Mathlib (the release pinned in
+#            checker/mathlib.json) is in the Actions cache: fetched once from
+#            Mathlib's own cache and confirmed complete, never compiled, and
+#            before any uploaded code runs. Checks restore it in a minute.
 #   check:  one fresh VM per proof, no secrets, read-only token: unpacks the
 #           upload into a project of ours and runs `lake comparator`, which
 #           builds it inside a bubblewrap sandbox. Writes one result file.
@@ -24,6 +28,9 @@ concurrency:
 
 env:
   SITE: https://sethl.es
+  # The built Mathlib project. (Mathlib's download folder isn't needed: a
+  # project with these files resolves without fetching anything.)
+  MATHLIB_CACHE_PATHS: ~/mathlib-base
 
 jobs:
   plan:
@@ -39,9 +46,44 @@ jobs:
       - id: pending
         run: node checker/plan.mjs
 
-  check:
+  mathlib:
     needs: plan
     if: needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.MATHLIB_CACHE_PATHS }}
+          key: mathlib-${{ hashFiles('checker/mathlib.json') }}-v1
+          lookup-only: true
+      - name: Make room
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Install Lean
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh             | sh -s -- -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Fetch and confirm a built Mathlib
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: node checker/mathlib.mjs
+      - name: Save it for the checks
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.MATHLIB_CACHE_PATHS }}
+          key: mathlib-${{ hashFiles('checker/mathlib.json') }}-v1
+
+  check:
+    needs: [plan, mathlib]
+    # Proofs without Mathlib go ahead even if the mathlib job failed; those
+    # with it then stop (no built Mathlib) and wait for the next run.
+    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' }}
     runs-on: ubuntu-24.04
     # The budget per proof is in run.mjs (45 minutes); this covers setup too.
     timeout-minutes: 75
@@ -59,6 +101,15 @@ jobs:
       - name: Unpack the upload into a project
         id: prepare
         run: node checker/prepare.mjs
+      - name: Make room for Mathlib
+        if: steps.prepare.outputs.mathlib == 'true'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Restore the built Mathlib
+        if: steps.prepare.outputs.mathlib == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.MATHLIB_CACHE_PATHS }}
+          key: mathlib-${{ hashFiles('checker/mathlib.json') }}-v1
       - name: Install Lean and the sandbox
         if: steps.prepare.outputs.ready == 'true'
         run: |
@@ -81,7 +132,7 @@ jobs:
           retention-days: 30
 
   report:
-    needs: [plan, check]
+    needs: [plan, mathlib, check]
     # Report whatever finished, even if some checks failed to run.
     if: always() && needs.plan.outputs.any == 'true'
     runs-on: ubuntu-24.04
