@@ -1,0 +1,102 @@
+# Checks the Lean proofs uploaded to sethl.es, and reports the results.
+#
+#   plan:   lists the proofs waiting for a check (the site's pending.json).
+#   check:  one fresh VM per proof, no secrets, read-only token: unpacks the
+#           upload into a project of ours and runs `lake comparator`, which
+#           builds it inside a bubblewrap sandbox. Writes one result file.
+#   report: runs no uploaded code. Signs each result with PROOF_CHECK_SECRET
+#           and posts it to the site.
+#
+# Uploaded text never reaches a shell: proof data travels in environment
+# variables and files, never in ${{ }} inside a run script.
+name: check proofs
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: check-proofs
+  cancel-in-progress: false
+
+env:
+  SITE: https://sethl.es
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      proofs: ${{ steps.pending.outputs.proofs }}
+      any: ${{ steps.pending.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: pending
+        run: node checker/plan.mjs
+
+  check:
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-24.04
+    # The budget per proof is in run.mjs (45 minutes); this covers setup too.
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        proof: ${{ fromJSON(needs.plan.outputs.proofs) }}
+    env:
+      PROOF: ${{ toJSON(matrix.proof) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack the upload into a project
+        id: prepare
+        run: node checker/prepare.mjs
+      - name: Install Lean and the sandbox
+        if: steps.prepare.outputs.ready == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          # Ubuntu 24.04 limits unprivileged user namespaces, which bwrap needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc true
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check with lake comparator
+        if: steps.prepare.outputs.ready == 'true'
+        run: node checker/run.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.proof.number }}
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    needs: [plan, check]
+    # Report whatever finished, even if some checks failed to run.
+    if: always() && needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: results/
+          merge-multiple: true
+      - name: Sign and send the results
+        run: node checker/report.mjs
+        env:
+          PROOF_CHECK_SECRET: ${{ secrets.PROOF_CHECK_SECRET }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
