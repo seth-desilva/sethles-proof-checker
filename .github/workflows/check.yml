@@ -15,9 +15,12 @@
 # variables and files, never in ${{ }} inside a run script.
 name: check proofs
 
+# Started by the site (its checker-dispatch.ts calls workflow_dispatch) when a
+# proof is uploaded or put back in the queue, and every 2 hours while proofs
+# wait; the schedule here is only a fallback in case those starts stop.
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '23 */6 * * *'
   workflow_dispatch:
 
 permissions: {}

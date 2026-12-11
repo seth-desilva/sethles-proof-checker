@@ -2,7 +2,8 @@
 
 Checks the Lean proofs uploaded to [sethl.es](https://sethl.es/knights/proofs) and reports each
 result to the site, where the proof's page shows it ("server-verified", "rejected by the server
-check", …). Runs on GitHub Actions every 15 minutes, and on demand.
+check", …). Runs on GitHub Actions when the site starts it (a proof uploaded or put back in the
+queue, and every 2 hours while proofs wait), every 6 hours as a fallback, and on demand.
 
 ## How a proof is checked
 
