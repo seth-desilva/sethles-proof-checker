@@ -16,7 +16,7 @@ if (!files.length) {
 	console.log('no results to report');
 	process.exit(0);
 }
-const { proofs } = await get('/knights/proof/pending.json');
+const { proofs } = await get('/knights/proofs/pending.json');
 const waiting = new Map(proofs.map((p) => [p.number, p.sha256]));
 
 let failed = false;

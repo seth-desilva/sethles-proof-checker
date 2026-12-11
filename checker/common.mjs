@@ -80,6 +80,6 @@ export function writeResult(result) {
 export async function thisProof() {
 	const { number } = JSON.parse(process.env.PROOF ?? '{}');
 	if (!Number.isInteger(number)) throw new Error('PROOF must name a proof number');
-	const { proofs } = await get('/knights/proof/pending.json');
+	const { proofs } = await get('/knights/proofs/pending.json');
 	return proofs.find((p) => p.number === number) ?? null;
 }

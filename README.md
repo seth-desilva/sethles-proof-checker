@@ -1,13 +1,13 @@
 # sethl.es proof checker
 
-Checks the Lean proofs uploaded to [sethl.es](https://sethl.es/knights/proof) and reports each
+Checks the Lean proofs uploaded to [sethl.es](https://sethl.es/knights/proofs) and reports each
 result to the site, where the proof's page shows it ("server-verified", "rejected by the server
 check", …). Runs on GitHub Actions every 15 minutes, and on demand.
 
 ## How a proof is checked
 
 1. **plan** reads the proofs waiting for a check from
-   [`/knights/proof/pending.json`](https://sethl.es/knights/proof/pending.json).
+   [`/knights/proofs/pending.json`](https://sethl.es/knights/proofs/pending.json).
 2. **mathlib** makes sure a built Mathlib (the release pinned in `checker/mathlib.json`) is in the
    Actions cache. The first time, it fetches Mathlib's own prebuilt files and confirms every module is
    up to date (`lake build --no-build Mathlib`). Mathlib is never compiled here, and no uploaded code
@@ -17,7 +17,7 @@ check", …). Runs on GitHub Actions every 15 minutes, and on demand.
    - `prepare.mjs` downloads the upload and checks its SHA-256 against the site's record. It
      unpacks the upload, laid out as uploaded (data files included), into a project of ours: our
      `lakefile.toml` and `lean-toolchain`, the site library (`/knights/library/source.json`), and
-     the challenge (`/knights/proof/<n>/challenge.lean`, the claim's statement with `sorry`, written
+     the challenge (`/knights/proofs/<n>/challenge.lean`, the claim's statement with `sorry`, written
      by the site from the stored claim). The modules are those reachable from the main file's imports,
      each found in whichever source folder holds it. The upload's own lakefile is only read: for its
      source folders, and for which libraries ask for `precompileModules` (their modules get it in
