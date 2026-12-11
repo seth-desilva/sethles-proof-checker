@@ -49,6 +49,14 @@ export const STANDARD_AXIOMS = ['propext', 'Quot.sound', 'Classical.choice'];
  */
 export const BUDGET_MINUTES = 180;
 
+/**
+ * The most the site owner can allow one proof, for all of its check
+ * (comparator and the native_decide tier together): 5½ hours, which with
+ * setup fits the job's 355 minutes in check-one.yml (GitHub stops jobs at 6
+ * hours). The site offers 4, 5 and 5½ hours.
+ */
+export const MAX_BUDGET_MINUTES = 330;
+
 /** What did the checking, for the site's records. */
 export const CHECKER = `proof-checker ${(process.env.GITHUB_SHA ?? 'local').slice(0, 7)}, ${TOOLCHAIN.split(':')[1]}`;
 

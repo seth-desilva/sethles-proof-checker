@@ -17,7 +17,9 @@ if (!files.length) {
 	process.exit(0);
 }
 const { proofs } = await get('/knights/proofs/pending.json');
-const waiting = new Map(proofs.map((p) => [p.number, p.sha256]));
+const waiting = new Map(proofs.map((p) => [p.number, p]));
+/** A budget as the site and the results give it: whole minutes, or null (the default). */
+const minutes = (v) => (Number.isInteger(v) && v > 0 ? v : null);
 
 let failed = false;
 for (const f of files) {
@@ -34,8 +36,15 @@ for (const f of files) {
 		failed = true;
 		continue;
 	}
-	if (waiting.get(r.number) !== r.sha256) {
+	const now = waiting.get(r.number);
+	if (now?.sha256 !== r.sha256) {
 		console.log(`proof #${r.number}: no longer waiting with that file, skipped`);
+		continue;
+	}
+	// The site owner may have allowed it a longer check (or taken that back)
+	// while this one ran: the site would refuse this result, so don't send it.
+	if (minutes(now.budgetMinutes) !== minutes(r.budgetMinutes)) {
+		console.log(`proof #${r.number}: now waiting for a check with another budget, skipped`);
 		continue;
 	}
 	const body = JSON.stringify({
@@ -46,7 +55,8 @@ for (const f of files) {
 		note: r.note === null ? null : r.note.slice(0, 1000),
 		log: process.env.RUN_URL ?? null,
 		checker: r.checker.slice(0, 200),
-		at: new Date().toISOString()
+		at: new Date().toISOString(),
+		budgetMinutes: minutes(r.budgetMinutes)
 	});
 	const signature = 'sha256=' + createHmac('sha256', secret).update(body).digest('hex');
 	const res = await fetch(`${SITE}/api/proofs/${r.number}/check`, {

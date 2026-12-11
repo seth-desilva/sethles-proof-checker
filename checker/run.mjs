@@ -11,7 +11,14 @@
 // Both run only our lakefile and the pinned Mathlib, never uploaded code.
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { BUDGET_MINUTES, MATHLIB_BASE, summary, timed, writeResult } from './common.mjs';
+import {
+	BUDGET_MINUTES,
+	MATHLIB_BASE,
+	MAX_BUDGET_MINUTES,
+	summary,
+	timed,
+	writeResult
+} from './common.mjs';
 import { judge } from './judge.mjs';
 import { nativeTier } from './native.mjs';
 
@@ -49,13 +56,22 @@ if (meta.mathlib) {
 	timed(`Mathlib confirmed built (${meta.mathlibImports.length} imported modules)`, t);
 }
 
+// A longer check the site owner allowed: one budget for comparator and the
+// native_decide tier together, instead of 3 hours plus up to two (at most
+// MAX_BUDGET_MINUTES, to fit the job's limit). Otherwise the default.
+const allowed = meta.budgetMinutes ? Math.min(meta.budgetMinutes, MAX_BUDGET_MINUTES) : null;
+const budget = allowed ?? BUDGET_MINUTES;
+const deadline = allowed ? Date.now() + allowed * 60_000 : null;
+
 // The check itself, streamed to the log as it goes.
 t = Date.now();
-console.log(`$ lake comparator --json (budget ${BUDGET_MINUTES} minutes)`);
+console.log(
+	`$ lake comparator --json (budget ${budget} minutes${allowed ? ', for all of the check' : ''})`
+);
 const run = await new Promise((done) => {
 	const p = spawn(
 		'timeout',
-		['--kill-after=60', `${BUDGET_MINUTES}m`, 'lake', 'comparator', '--json'],
+		['--kill-after=60', `${budget}m`, 'lake', 'comparator', '--json'],
 		{
 			cwd: 'work',
 			env: { ...process.env, LEAN_NUM_THREADS: '4' },
@@ -68,14 +84,31 @@ const run = await new Promise((done) => {
 });
 timed('lake comparator', t);
 
-let { status, note } = judge(run.status, run.stdout, BUDGET_MINUTES);
+let { status, note } = judge(run.status, run.stdout, budget);
 console.log(run.stdout.slice(0, 20000));
-// Stopped only on native_decide's axioms: the native_decide tier (native.mjs).
+// Stopped only on native_decide's axioms: the native_decide tier (native.mjs),
+// with what is left of an allowed budget.
 let nativeChecks = null;
 if (status === 'native') {
 	const config = JSON.parse(readFileSync('work/comparator.json', 'utf8'));
-	({ status, note, nativeChecks } = nativeTier(config.theorem_names, config.solution_module));
+	if (deadline && deadline - Date.now() < 60_000)
+		({ status, note } = {
+			status: 'timeout',
+			note: `over the ${allowed}-minute budget: comparator used it all, leaving none for its native_decide checks`
+		});
+	else
+		({ status, note, nativeChecks } = nativeTier(config.theorem_names, config.solution_module, {
+			deadline,
+			budget: allowed
+		}));
 }
-writeResult({ number: meta.number, sha256: meta.sha256, status, nativeChecks, note });
+writeResult({
+	number: meta.number,
+	sha256: meta.sha256,
+	status,
+	nativeChecks,
+	note,
+	budgetMinutes: meta.budgetMinutes ?? null
+});
 const firstLine = (note ?? '').split('\n')[0].slice(0, 200);
 summary(`proof #${meta.number}: ${status}${firstLine ? ` (${firstLine})` : ''}`);

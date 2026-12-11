@@ -119,8 +119,18 @@ function sandboxed(cmd, args, { readable, env, stdoutFile, minutes }) {
 /**
  * The native_decide tier for the project in work/, after comparator stopped
  * only on native_decide axioms: { status, nativeChecks, note }.
+ *
+ * Each step gets NATIVE_MINUTES, or for a proof the site owner allowed a
+ * longer check, whatever is left before `deadline` (ms) of its `budget`
+ * (minutes, for all of the check).
  */
-export function nativeTier(theorems, solutionModule) {
+export function nativeTier(theorems, solutionModule, { deadline = null, budget = null } = {}) {
+	const minutes = () =>
+		deadline ? Math.max(1, Math.floor((deadline - Date.now()) / 60_000)) : NATIVE_MINUTES;
+	const tooSlow = (what) =>
+		deadline
+			? `${what} ran past the ${budget}-minute budget`
+			: `${what} took over ${NATIVE_MINUTES} minutes`;
 	// 1. The files.
 	for (const file of leanFiles('work/upload')) {
 		const why = forbiddenIn(readFileSync(file, 'utf8'));
@@ -146,11 +156,11 @@ export function nativeTier(theorems, solutionModule) {
 		readable: [project, prefix],
 		env: { ...env, LEAN_PATH: leanPath },
 		stdoutFile: exportFile,
-		minutes: NATIVE_MINUTES
+		minutes: minutes()
 	});
 	timed('native_decide tier: export', t);
 	if (exp.status === 124 || exp.status === 137)
-		return { status: 'timeout', nativeChecks: null, note: `exporting it took over ${NATIVE_MINUTES} minutes` };
+		return { status: 'timeout', nativeChecks: null, note: tooSlow('exporting it') };
 	if (exp.status !== 0 || !existsSync(exportFile))
 		throw new Error(`the export failed (${exp.status}): ${exp.stderr.slice(-2000)}`);
 
@@ -182,11 +192,11 @@ export function nativeTier(theorems, solutionModule) {
 	const kernel = sandboxed(join(prefix, 'bin', 'leanchecker'), ['--from-export', exportFile], {
 		readable: [exportFile, prefix],
 		env,
-		minutes: NATIVE_MINUTES
+		minutes: minutes()
 	});
 	timed('native_decide tier: kernel replay', t);
 	if (kernel.status === 124 || kernel.status === 137)
-		return { status: 'timeout', nativeChecks: null, note: `the kernel replay took over ${NATIVE_MINUTES} minutes` };
+		return { status: 'timeout', nativeChecks: null, note: tooSlow('the kernel replay') };
 	if (kernel.status !== 0)
 		return {
 			status: 'rejected',

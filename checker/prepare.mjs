@@ -414,6 +414,12 @@ if (!proof) {
 	output('ready', 'false');
 	process.exit(0);
 }
+// A longer check the site owner allowed (minutes, for all of it), or null:
+// the default. Sent back with the result, which the site records only if
+// the proof still has this budget.
+const budgetMinutes =
+	Number.isInteger(proof.budgetMinutes) && proof.budgetMinutes > 0 ? proof.budgetMinutes : null;
+if (budgetMinutes) console.log(`proof #${proof.number}: allowed ${budgetMinutes} minutes in all`);
 const library = await get('/knights/library/source.json');
 if (library.toolchain !== TOOLCHAIN)
 	throw new Error(`the site library needs ${library.toolchain}; this checker has ${TOOLCHAIN}`);
@@ -467,7 +473,8 @@ try {
 			mathlib,
 			mathlibImports,
 			modules: modules.map((m) => m.module),
-			precompiled: [...native].sort()
+			precompiled: [...native].sort(),
+			budgetMinutes
 		}) + '\n'
 	);
 	console.log(
@@ -477,6 +484,13 @@ try {
 	output('mathlib', mathlib ? 'true' : 'false');
 } catch (err) {
 	if (!(err instanceof Refusal)) throw err;
-	writeResult({ number: proof.number, sha256, status: 'error', nativeChecks: null, note: err.message });
+	writeResult({
+		number: proof.number,
+		sha256,
+		status: 'error',
+		nativeChecks: null,
+		note: err.message,
+		budgetMinutes
+	});
 	output('ready', 'false');
 }

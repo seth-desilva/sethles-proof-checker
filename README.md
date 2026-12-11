@@ -32,7 +32,8 @@ queue, and every 2 hours while proofs wait), every 6 hours as a fallback, and on
      which builds the upload inside a bubblewrap sandbox. The project is read-only there, `/tmp`
      and home are private, and there is no network. It then exports the proof terms, checks that
      each `rule_i` states exactly the challenge's theorem, allows only Lean's standard axioms, and
-     re-checks everything with Lean's kernel. The budget is 3 hours per proof.
+     re-checks everything with Lean's kernel. The budget is 3 hours per proof (see "Longer
+     checks" below).
    - If comparator stopped only on `native_decide` axioms, `native.mjs` finishes the check: the
      upload's files may not mention `_native`, add declarations from a metaprogram, or declare
      `@[implemented_by]`/`@[extern]` (comments and strings aside); the proof is exported again in
@@ -62,6 +63,21 @@ Each check job writes its timings on the run's summary page (fetching Mathlib, r
 
 A run that fails for the checker's own reasons (no sandbox, no report, network) reports nothing.
 The proof waits for the next run.
+
+## Longer checks
+
+The site owner can allow one proof a longer check from its page: 4, 5 or 5½ hours for all of it
+(comparator, then the native_decide tier), instead of 3 hours plus up to two. GitHub stops any job
+at 6 hours, setup included, so 5½ hours is the most.
+
+- The proof is listed in `pending.json` with `budgetMinutes`. Regular runs leave it alone; the site
+  starts a run of its own with the workflow's `proof` input. That run is titled "check proof #N" and
+  has its own concurrency group, so its hours don't hold up the regular runs.
+- The site's "stop the check" records the check as stopped and cancels that run by its title; nothing
+  else is affected. (Cancelling it here on GitHub instead leaves the proof waiting, and the site
+  starts it again within 2 hours.)
+- Every result carries the budget it was checked with, and the site records it only if the proof
+  still has that budget. A regular run's result can't land on a proof given a longer check since.
 
 ## Setup
 

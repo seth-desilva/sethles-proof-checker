@@ -36,9 +36,10 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     # comparator's budget is in common.mjs (3 hours), the native_decide tier's in
-    # native.mjs (two steps of an hour at most); this covers setup too. Under
-    # GitHub's 6-hour limit per job.
-    timeout-minutes: 340
+    # native.mjs (two steps of an hour at most); a proof the site owner allowed
+    # longer has one budget for both, at most 5½ hours (run.mjs). This covers
+    # setup too, just under GitHub's 6-hour limit per job.
+    timeout-minutes: 355
     permissions:
       contents: read
     env:

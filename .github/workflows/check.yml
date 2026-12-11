@@ -18,15 +18,29 @@ name: check proofs
 # Started by the site (its checker-dispatch.ts calls workflow_dispatch) when a
 # proof is uploaded or put back in the queue, and every 2 hours while proofs
 # wait; the schedule here is only a fallback in case those starts stop.
+#
+# Started with `proof`, it checks only that proof, one the site owner allowed
+# a longer check (pending.json's budgetMinutes): its own run, titled "check
+# proof #N", in its own concurrency group, so its hours hold up no other
+# proof, and the site's "stop the check" cancels it alone (by that title).
+# Regular runs leave such proofs to their own runs.
 on:
   schedule:
     - cron: '23 */6 * * *'
   workflow_dispatch:
+    inputs:
+      proof:
+        description: 'Check only this proof (its number), with the budget the site allows it'
+        type: string
+        required: false
+
+# Quoted: in YAML a plain value would end at " #".
+run-name: "${{ inputs.proof && format('check proof #{0}', inputs.proof) || 'check proofs' }}"
 
 permissions: {}
 
 concurrency:
-  group: check-proofs
+  group: "${{ inputs.proof && format('check-proof-{0}', inputs.proof) || 'check-proofs' }}"
   cancel-in-progress: false
 
 env:
@@ -48,6 +62,9 @@ jobs:
       - uses: actions/checkout@v4
       - id: pending
         run: node checker/plan.mjs
+        env:
+          # Read by plan.mjs, which accepts digits only.
+          ONLY_PROOF: ${{ inputs.proof }}
 
   mathlib:
     needs: plan
