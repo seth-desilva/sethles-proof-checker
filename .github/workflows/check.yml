@@ -15,15 +15,17 @@
 # variables and files, never in ${{ }} inside a run script.
 name: check proofs
 
-# Started by the site (its checker-dispatch.ts calls workflow_dispatch) when a
-# proof is uploaded or put back in the queue, and every 2 hours while proofs
-# wait; the schedule here is only a fallback in case those starts stop.
+# Started by the site (its checker-dispatch.ts calls workflow_dispatch) with
+# `proof`: a run that checks only that proof, titled "check proof #N", in its
+# own concurrency group, so a slow proof holds up no other. The site keeps a
+# few going at once for proofs with the default budget, smallest file first,
+# and starts the next as each result arrives; a proof the site owner allowed
+# a longer check (pending.json's budgetMinutes) gets its run at once. The
+# site's "stop the check" cancels a proof's run by its title.
 #
-# Started with `proof`, it checks only that proof, one the site owner allowed
-# a longer check (pending.json's budgetMinutes): its own run, titled "check
-# proof #N", in its own concurrency group, so its hours hold up no other
-# proof, and the site's "stop the check" cancels it alone (by that title).
-# Regular runs leave such proofs to their own runs.
+# Without `proof` (the schedule here, or by hand): a shared run of the
+# waiting proofs with the default budget, only while the site isn't starting
+# runs itself (pending.json's siteStarts). A fallback in case those starts stop.
 on:
   schedule:
     - cron: '23 */6 * * *'

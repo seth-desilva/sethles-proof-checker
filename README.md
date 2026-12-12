@@ -2,8 +2,9 @@
 
 Checks the Lean proofs uploaded to [sethl.es](https://sethl.es/knights/proofs) and reports each
 result to the site, where the proof's page shows it ("server-verified", "rejected by the server
-check", …). Runs on GitHub Actions when the site starts it (a proof uploaded or put back in the
-queue, and every 2 hours while proofs wait), every 6 hours as a fallback, and on demand.
+check", …). Runs on GitHub Actions when the site starts it: one run per proof, a few at a time, smallest file first,
+the next starting as each result arrives. Every 6 hours, as a fallback, a shared run checks waiting
+proofs if the site isn't starting runs itself.
 
 ## How a proof is checked
 
@@ -70,14 +71,14 @@ The site owner can allow one proof a longer check from its page: 4, 5 or 5½ hou
 (comparator, then the native_decide tier), instead of 3 hours plus up to two. GitHub stops any job
 at 6 hours, setup included, so 5½ hours is the most.
 
-- The proof is listed in `pending.json` with `budgetMinutes`. Regular runs leave it alone; the site
-  starts a run of its own with the workflow's `proof` input. That run is titled "check proof #N" and
-  has its own concurrency group, so its hours don't hold up the regular runs.
+- The proof is listed in `pending.json` with `budgetMinutes`. Shared runs leave it alone; the site
+  starts its run (the workflow's `proof` input, titled "check proof #N", like every proof's) at once,
+  outside the few it keeps going for the other proofs, so its hours hold up none of them.
 - The site's "stop the check" records the check as stopped and cancels that run by its title; nothing
   else is affected. (Cancelling it here on GitHub instead leaves the proof waiting, and the site
   starts it again within 2 hours.)
 - Every result carries the budget it was checked with, and the site records it only if the proof
-  still has that budget. A regular run's result can't land on a proof given a longer check since.
+  still has that budget. A default check's result can't land on a proof given a longer check since.
 
 ## Setup
 
