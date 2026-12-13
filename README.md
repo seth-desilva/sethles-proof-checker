@@ -23,8 +23,9 @@ proofs if the site isn't starting runs itself.
      by the site from the stored claim). The modules are those reachable from the main file's imports,
      each found in whichever source folder holds it. The upload's own lakefile is only read: for its
      source folders, and for which libraries ask for `precompileModules` (their modules get it in
-     ours too, so `native_decide` checks run as native code, often hours faster). Its lock file is
-     ignored. Imports may come only from Lean, the site library, and one pinned Mathlib release.
+     ours too, so `native_decide` checks run as native code, often hours faster). Our library for
+     the site's modules is named `SiteLibrary`, not `Knights`, so that Lake loads it before the
+     precompiled code that calls into it. Its lock file is ignored. Imports may come only from Lean, the site library, and one pinned Mathlib release.
      Nothing uploaded runs in this step.
    - For a proof that imports Mathlib, `run.mjs` moves the restored Mathlib into the project and
      confirms every Mathlib module the proof imports is already built. If any isn't, the job fails

@@ -368,6 +368,13 @@ function resolveModules(files, mainPath, hints) {
 /**
  * Our lakefile: the site library, the challenge, and the upload's modules,
  * one library per source folder, split by whether they are precompiled.
+ *
+ * The site library's lean_lib isn't named Knights. Lake treats a library
+ * named for its one root as a plugin, and Lean loads plugins after the
+ * shared libraries of precompiled imports. A precompiled module whose native
+ * code holds a site function as a value (a Decidable instance passed on, as
+ * native_decide proofs do) then fails to load, its symbol not yet defined.
+ * Under another name the site library is loaded first, as a dependency.
  */
 function lakefile(mathlib, modules, native) {
 	const groups = new Map();
@@ -381,7 +388,8 @@ function lakefile(mathlib, modules, native) {
 		'',
 		...(mathlib ? [...MATHLIB_REQUIRE, ''] : []),
 		'[[lean_lib]]',
-		'name = "Knights"',
+		'name = "SiteLibrary"',
+		'roots = ["Knights"]',
 		'',
 		'[[lean_lib]]',
 		'name = "Challenge"',
