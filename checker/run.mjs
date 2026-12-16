@@ -10,7 +10,8 @@
 // - `lake resolve-deps` writes the manifest comparator needs.
 // Both run only our lakefile and the pinned Mathlib, never uploaded code.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statfsSync } from 'node:fs';
+import { readClipped } from './clip.mjs';
 import {
 	BUDGET_MINUTES,
 	MATHLIB_BASE,
@@ -28,6 +29,40 @@ function sh(cmd, args) {
 	console.log(`$ ${cmd} ${args.join(' ')}`);
 	const r = spawnSync(cmd, args, { cwd: 'work', stdio: 'inherit' });
 	if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')} failed (${r.status})`);
+}
+
+const gb = (n) => `${(n / 2 ** 30).toFixed(1)} GB`;
+
+/**
+ * Memory, swap and disk now, and the processes using the most memory: in the
+ * log every few minutes while comparator runs (it prints nothing until it
+ * ends), so a runner that dies (out of memory or disk) leaves a trace.
+ */
+function resources() {
+	try {
+		return usage();
+	} catch (e) {
+		return `(couldn't read memory and disk: ${e.message})`; // never stops the check
+	}
+}
+
+function usage() {
+	const mem = {};
+	for (const m of readFileSync('/proc/meminfo', 'utf8').matchAll(/^(\w+):\s+(\d+) kB/gm))
+		mem[m[1]] = Number(m[2]) * 1024;
+	const disk = statfsSync('/');
+	const top = (spawnSync('ps', ['-eo', 'rss=,comm=', '--sort=-rss'], { encoding: 'utf8' }).stdout ?? '')
+		.trim()
+		.split('\n')
+		.slice(0, 3)
+		.map((l) => l.trim().split(/\s+/))
+		.map(([rss, name]) => `${name} ${gb(Number(rss) * 1024)}`)
+		.join(', ');
+	return (
+		`memory ${gb(mem.MemTotal - mem.MemAvailable)} of ${gb(mem.MemTotal)} in use, ` +
+		`swap ${gb(mem.SwapTotal - mem.SwapFree)} of ${gb(mem.SwapTotal)}, ` +
+		`disk ${gb(disk.bavail * disk.bsize)} free; most memory: ${top}`
+	);
 }
 
 let t = Date.now();
@@ -63,29 +98,44 @@ const allowed = meta.budgetMinutes ? Math.min(meta.budgetMinutes, MAX_BUDGET_MIN
 const budget = allowed ?? BUDGET_MINUTES;
 const deadline = allowed ? Date.now() + allowed * 60_000 : null;
 
-// The check itself, streamed to the log as it goes.
+// The check itself. Its JSON report goes to a file: it holds the whole output
+// of every step (the upload's build log, for one), which for a big proof is
+// more than one JavaScript string can hold. readClipped shortens it.
 t = Date.now();
 console.log(
 	`$ lake comparator --json (budget ${budget} minutes${allowed ? ', for all of the check' : ''})`
 );
-const run = await new Promise((done) => {
+console.log(`at the start: ${resources()}`);
+const REPORT = 'comparator-report.json';
+const reportFile = openSync(REPORT, 'w');
+const watch = setInterval(
+	() => console.log(`after ${Math.round((Date.now() - t) / 60_000)} min: ${resources()}`),
+	5 * 60_000
+);
+const status0 = await new Promise((done) => {
 	const p = spawn(
 		'timeout',
 		['--kill-after=60', `${budget}m`, 'lake', 'comparator', '--json'],
 		{
 			cwd: 'work',
 			env: { ...process.env, LEAN_NUM_THREADS: '4' },
-			stdio: ['ignore', 'pipe', 'inherit']
+			stdio: ['ignore', reportFile, 'inherit']
 		}
 	);
-	let stdout = '';
-	p.stdout.on('data', (d) => (stdout += d));
-	p.on('close', (status) => done({ status, stdout }));
+	p.on('close', (status) => done(status));
 });
+clearInterval(watch);
+closeSync(reportFile);
 timed('lake comparator', t);
+console.log(`at the end: ${resources()}`);
 
-let { status, note } = judge(run.status, run.stdout, budget);
-console.log(run.stdout.slice(0, 20000));
+const report = readClipped(REPORT);
+if (report.clipped)
+	summary(
+		`comparator's report: ${gb(report.bytes)}, ${report.clipped} of its outputs shortened to their start and end`
+	);
+let { status, note } = judge(status0, report.text, budget);
+console.log(report.text.slice(0, 20000));
 // Stopped only on native_decide's axioms: the native_decide tier (native.mjs),
 // with what is left of an allowed budget.
 let nativeChecks = null;

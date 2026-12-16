@@ -35,7 +35,12 @@ proofs if the site isn't starting runs itself.
      and home are private, and there is no network. It then exports the proof terms, checks that
      each `rule_i` states exactly the challenge's theorem, allows only Lean's standard axioms, and
      re-checks everything with Lean's kernel. The budget is 3 hours per proof (see "Longer
-     checks" below).
+     checks" below). Its `--json` report holds the whole output of every step, the upload's
+     build log among them, which for a big proof can be more than a gigabyte. So the report goes
+     to a file, and `clip.mjs` reads it back with each long output cut to its start and end, plus
+     Lean's error lines from the part left out. While comparator runs, the log shows memory, swap
+     and disk every 5 minutes. The job adds 16 GB of swap on the runner's spare disk first, so a
+     check that needs more than the runner's 16 GB of memory runs slower rather than dying.
    - If comparator stopped only on `native_decide` axioms, `native.mjs` finishes the check: the
      upload's files may not mention `_native`, add declarations from a metaprogram, or declare
      `@[implemented_by]`/`@[extern]` (comments and strings aside); the proof is exported again in

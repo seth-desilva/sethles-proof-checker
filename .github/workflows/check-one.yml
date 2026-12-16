@@ -69,6 +69,26 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
             | sh -s -- -y --default-toolchain none --no-modify-path
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      # comparator keeps the whole output of each step it runs until it prints
+      # its report, and a big proof's build needs much memory of its own: past
+      # the runner's 16 GB the runner dies, and the check ends with no result.
+      # Swap on the runner's spare disk (/mnt) lets such a check finish, more
+      # slowly. Never fatal.
+      - name: Add swap
+        if: steps.prepare.outputs.ready == 'true'
+        run: |
+          avail=$(df --output=avail -k /mnt 2>/dev/null | tail -1 | tr -d ' ')
+          if [ "${avail:-0}" -gt 25000000 ]; then
+            sudo fallocate -l 16G /mnt/checker.swap \
+              && sudo chmod 600 /mnt/checker.swap \
+              && sudo mkswap /mnt/checker.swap > /dev/null \
+              && sudo swapon /mnt/checker.swap \
+              || echo "no extra swap"
+          else
+            echo "no extra swap: too little room on /mnt"
+          fi
+          free -h
+          df -h / /mnt || true
       - name: Check with lake comparator
         if: steps.prepare.outputs.ready == 'true'
         run: node checker/run.mjs
