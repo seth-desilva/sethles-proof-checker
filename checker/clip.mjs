@@ -6,7 +6,7 @@
 // JavaScript string can hold (about 512 MB), and far more than a verdict
 // needs. So the report goes to a file, and each string in it longer than
 // KEEP_START + KEEP_END bytes is cut to its start and end, with a note saying
-// how much was left out and Lean's error lines from the part left out (what
+// how much was left out and the error lines from the part left out (what
 // judge.mjs looks for). The result is JSON again, small enough to parse.
 //
 // It works on the JSON text byte by byte, without parsing: a string's bytes
@@ -17,15 +17,23 @@ import { closeSync, openSync, readSync } from 'node:fs';
 /** The bytes kept from a long string's start, and from its end. */
 export const KEEP_START = 16 * 1024;
 export const KEEP_END = 16 * 1024;
-/** At most this many of Lean's error lines from a string's left-out middle, each cut to LINE_MAX bytes. */
+/** At most this many error lines from a string's left-out middle, each cut to LINE_MAX bytes. */
 export const MAX_LINES = 20;
 const LINE_MAX = 2000;
 
 const QUOTE = 0x22;
 const BACKSLASH = 0x5c;
 
-/** A line of a build log that judge.mjs reports: one of Lean's errors at a file position. */
-const isErrorLine = (line) => /\.lean:\d+:\d+:/.test(line) && /error/i.test(line);
+/**
+ * A line of a build log that judge.mjs reports: one of Lean's errors at a
+ * file position, Lake's word that Lean stopped without one ("Lean exited with
+ * code 137"), or the module Lake was building when a job failed ("✖ [5/6]
+ * Building X").
+ */
+export const isErrorLine = (line) =>
+	(/\.lean:\d+:\d+:/.test(line) && /error/i.test(line)) ||
+	/Lean exited with code \d+/.test(line) ||
+	/^✖ \[\d+\/\d+\] /.test(line);
 
 /** JSON string text (escaped, without quotes) for `text`. */
 const escaped = (text) => JSON.stringify(text).slice(1, -1);
@@ -109,7 +117,7 @@ export function clipper({ keepStart = KEEP_START, keepEnd = KEEP_END, maxLines =
 		if (left > 0) {
 			clipped++;
 			const size = left >= 1e6 ? `${(left / 1e6).toFixed(1)} MB` : `${left} bytes`;
-			const intro = errorLines.length ? "; Lean's error lines from it:" : '';
+			const intro = errorLines.length ? '; the error lines from it:' : '';
 			const lines = errorLines.map((l) => `${l}\n`).join('');
 			out.push(
 				Buffer.from(escaped(`\n… [${size} of this output left out by the checker${intro}]\n${lines}…`))

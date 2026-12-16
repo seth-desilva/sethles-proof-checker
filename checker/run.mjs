@@ -46,10 +46,39 @@ function resources() {
 	}
 }
 
-function usage() {
+/** /proc/meminfo, in bytes. */
+function meminfo() {
 	const mem = {};
 	for (const m of readFileSync('/proc/meminfo', 'utf8').matchAll(/^(\w+):\s+(\d+) kB/gm))
 		mem[m[1]] = Number(m[2]) * 1024;
+	return mem;
+}
+
+/**
+ * The backstop: when available memory and free swap together fall below
+ * this, comparator is stopped and the proof gets an 'error' result saying
+ * so. A runner that runs out dies (GitHub: "lost communication"), often hours
+ * in, and reports nothing; proof #95's build log once took 11 GB of memory
+ * and 13 GB of swap.
+ */
+const MIN_LEFT = 2 * 2 ** 30;
+
+/** How full memory is, in words, when it is nearly full (else null). */
+function nearlyOut() {
+	try {
+		const mem = meminfo();
+		if (!mem.MemTotal || mem.MemAvailable + mem.SwapFree >= MIN_LEFT) return null;
+		return (
+			`${gb(mem.MemTotal - mem.MemAvailable)} of ${gb(mem.MemTotal)} of memory and ` +
+			`${gb(mem.SwapTotal - mem.SwapFree)} of ${gb(mem.SwapTotal)} of swap in use`
+		);
+	} catch {
+		return null; // never stops the check by itself
+	}
+}
+
+function usage() {
+	const mem = meminfo();
 	const disk = statfsSync('/');
 	const top = (spawnSync('ps', ['-eo', 'rss=,comm=', '--sort=-rss'], { encoding: 'utf8' }).stdout ?? '')
 		.trim()
@@ -108,34 +137,70 @@ console.log(
 console.log(`at the start: ${resources()}`);
 const REPORT = 'comparator-report.json';
 const reportFile = openSync(REPORT, 'w');
-const watch = setInterval(
-	() => console.log(`after ${Math.round((Date.now() - t) / 60_000)} min: ${resources()}`),
-	5 * 60_000
-);
-const status0 = await new Promise((done) => {
-	const p = spawn(
-		'timeout',
-		['--kill-after=60', `${budget}m`, 'lake', 'comparator', '--json'],
-		{
-			cwd: 'work',
-			env: { ...process.env, LEAN_NUM_THREADS: '4' },
-			stdio: ['ignore', reportFile, 'inherit']
-		}
-	);
-	p.on('close', (status) => done(status));
+const minutes = () => Math.round((Date.now() - t) / 60_000);
+const watch = setInterval(() => console.log(`after ${minutes()} min: ${resources()}`), 5 * 60_000);
+// Its own process group (detached), so the backstop can stop `timeout` and
+// lake together. Comparator's sandboxes (bubblewrap) die with lake.
+const comparator = spawn('timeout', ['--kill-after=60', `${budget}m`, 'lake', 'comparator', '--json'], {
+	cwd: 'work',
+	env: { ...process.env, LEAN_NUM_THREADS: '4' },
+	stdio: ['ignore', reportFile, 'inherit'],
+	detached: true
 });
+function stopComparator() {
+	try {
+		process.kill(-comparator.pid, 'SIGKILL');
+	} catch {
+		comparator.kill('SIGKILL');
+	}
+}
+// A cancelled job (the site owner stopped the check) stops it too.
+for (const signal of ['SIGINT', 'SIGTERM'])
+	process.on(signal, () => {
+		stopComparator();
+		process.exit(1);
+	});
+let outOfMemory = null;
+const backstop = setInterval(() => {
+	const full = nearlyOut();
+	if (!full || outOfMemory) return;
+	outOfMemory = `${full} after ${minutes()} minutes`;
+	console.log(`stopping comparator, nearly out of memory: ${resources()}`);
+	stopComparator();
+}, 5_000);
+const status0 = await new Promise((done) => comparator.on('close', (status) => done(status)));
 clearInterval(watch);
+clearInterval(backstop);
 closeSync(reportFile);
 timed('lake comparator', t);
 console.log(`at the end: ${resources()}`);
 
-const report = readClipped(REPORT);
-if (report.clipped)
-	summary(
-		`comparator's report: ${gb(report.bytes)}, ${report.clipped} of its outputs shortened to their start and end`
-	);
-let { status, note } = judge(status0, report.text, budget);
-console.log(report.text.slice(0, 20000));
+/** What came of comparator: the judge's verdict, unless it was stopped. */
+function verdict() {
+	if (outOfMemory)
+		return {
+			status: 'error',
+			note: `it needed more memory than the server has, so its check was stopped (${outOfMemory})`
+		};
+	// 137 before the budget ran out: killed, but not by `timeout` (the
+	// kernel's out-of-memory killer, most likely).
+	if (status0 === 137 && Date.now() - t < budget * 60_000)
+		return {
+			status: 'error',
+			note: `its check was killed after ${minutes()} minutes, most likely for lack of memory`
+		};
+	const report = readClipped(REPORT);
+	if (report.clipped)
+		summary(
+			`comparator's report: ${gb(report.bytes)}, ${report.clipped} of its outputs shortened to their start and end`
+		);
+	// All of it, unless it is long: the start, and the end (where each
+	// step's error output is).
+	const text = report.text;
+	console.log(text.length <= 200_000 ? text : `${text.slice(0, 100_000)}\n…\n${text.slice(-100_000)}`);
+	return judge(status0, text, budget);
+}
+let { status, note } = verdict();
 // Stopped only on native_decide's axioms: the native_decide tier (native.mjs),
 // with what is left of an allowed budget.
 let nativeChecks = null;

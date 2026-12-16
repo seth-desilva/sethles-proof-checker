@@ -41,9 +41,15 @@ proofs if the site isn't starting runs itself.
      checks" below). Its `--json` report holds the whole output of every step, the upload's
      build log among them, which for a big proof can be more than a gigabyte. So the report goes
      to a file, and `clip.mjs` reads it back with each long output cut to its start and end, plus
-     Lean's error lines from the part left out. While comparator runs, the log shows memory, swap
+     the error lines from the part left out. While comparator runs, the log shows memory, swap
      and disk every 5 minutes. The job adds 16 GB of swap on the runner's spare disk first, so a
-     check that needs more than the runner's 16 GB of memory runs slower rather than dying.
+     check that needs more than the runner's 16 GB of memory runs slower rather than dying. If
+     memory and swap still run low (under 2 GB left between them), `run.mjs` stops comparator and
+     the proof gets "couldn't be server-checked" saying so, rather than the runner dying hours in
+     with nothing reported. `judge.mjs` tells a build that fails on the proof (Lean's errors, a
+     bad import, a panic) from one that was killed (Lean's exit code 137) or just stopped without
+     an error from Lean or Lake (Lake itself killed): those too are "couldn't be server-checked",
+     not a rejection.
    - If comparator stopped only on `native_decide` axioms, `native.mjs` finishes the check: the
      upload's files may not mention `_native`, add declarations from a metaprogram, or declare
      `@[implemented_by]`/`@[extern]` (comments and strings aside); the proof is exported again in
