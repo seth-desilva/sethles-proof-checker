@@ -25,7 +25,10 @@ proofs if the site isn't starting runs itself.
      source folders, and for which libraries ask for `precompileModules` (their modules get it in
      ours too, so `native_decide` checks run as native code, often hours faster). Our library for
      the site's modules is named `SiteLibrary`, not `Knights`, so that Lake loads it before the
-     precompiled code that calls into it. Its lock file is ignored. Imports may come only from Lean, the site library, and one pinned Mathlib release.
+     precompiled code that calls into it. Its lock file is ignored. Our lakefile also sets
+     `allowNonModules`: otherwise Lake warns about every file that imports Mathlib without a
+     `module` header, repeated once per import path, which came to gigabytes of build output for
+     one proof. Imports may come only from Lean, the site library, and one pinned Mathlib release.
      Nothing uploaded runs in this step.
    - For a proof that imports Mathlib, `run.mjs` moves the restored Mathlib into the project and
      confirms every Mathlib module the proof imports is already built. If any isn't, the job fails

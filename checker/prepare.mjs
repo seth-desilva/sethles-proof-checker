@@ -375,6 +375,13 @@ function resolveModules(files, mainPath, hints) {
  * code holds a site function as a value (a Decidable instance passed on, as
  * native_decide proofs do) then fails to load, its symbol not yet defined.
  * Under another name the site library is loaded first, as a dependency.
+ *
+ * allowNonModules: Mathlib is made for the module system, so Lake warns about
+ * every file that imports it without a `module` header, and each module
+ * repeats the warnings of everything it imports, once per import path. Over a
+ * deep import graph that came to 7.7 GB of build output (proof #95), which
+ * comparator holds in memory. Plain files importing Mathlib are fine; this
+ * setting only turns the warning off.
  */
 function lakefile(mathlib, modules, native) {
 	const groups = new Map();
@@ -385,6 +392,7 @@ function lakefile(mathlib, modules, native) {
 	}
 	return [
 		'name = "proof_check"',
+		'allowNonModules = true',
 		'',
 		...(mathlib ? [...MATHLIB_REQUIRE, ''] : []),
 		'[[lean_lib]]',
