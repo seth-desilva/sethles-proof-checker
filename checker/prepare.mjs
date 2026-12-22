@@ -489,6 +489,8 @@ try {
 			mathlib,
 			mathlibImports,
 			modules: modules.map((m) => m.module),
+			// For the native_decide tier's reading of the source (gate.mjs).
+			sources: modules.map((m) => ({ module: m.module, path: `upload/${m.path}` })),
 			precompiled: [...native].sort(),
 			budgetMinutes
 		}) + '\n'
