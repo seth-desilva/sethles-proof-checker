@@ -33,6 +33,9 @@ proofs if the site isn't starting runs itself.
    - For a proof that imports Mathlib, `run.mjs` moves the restored Mathlib into the project and
      confirms every Mathlib module the proof imports is already built. If any isn't, the job fails
      and the proof waits for the next run, rather than compiling Mathlib.
+   - For a proof whose source mentions `native`, `run.mjs` then has `SourceGate.lean` read it, before
+     anything uploaded has run (see "What a native_decide proof may use"). Its answer matters only to
+     the `native_decide` tier below.
    - `run.mjs` runs [`lake comparator`](https://lean-lang.org/doc/reference/4.37.0-rc1/ValidatingProofs/),
      which builds the upload inside a bubblewrap sandbox. The project is read-only there, `/tmp`
      and home are private, and there is no network. It then exports the proof terms, checks that
@@ -50,10 +53,9 @@ proofs if the site isn't starting runs itself.
      bad import, a panic) from one that was killed (Lean's exit code 137) or just stopped without
      an error from Lean or Lake (Lake itself killed): those too are "couldn't be server-checked",
      not a rejection.
-   - If comparator stopped only on `native_decide` axioms, `native.mjs` finishes the check: the
-     upload's files may not mention `_native`, add declarations from a metaprogram, or declare
-     `@[implemented_by]`/`@[extern]` (comments and strings aside); the proof is exported again in
-     the sandbox; `NativeAudit.lean` (with the toolchain's own export parser) lists every axiom the
+   - If comparator stopped only on `native_decide` axioms, `native.mjs` finishes the check:
+     `SourceGate.lean` must have passed the upload's source; the proof is exported again in the
+     sandbox; `NativeAudit.lean` (with the toolchain's own export parser) lists every axiom the
      theorems rest on, each of which must be a standard one or a `native_decide` axiom stating
      exactly `decide p = true`; and `leanchecker` replays the whole export in the kernel, in the
      sandbox. Up to an hour each for the export and the replay.
@@ -79,6 +81,43 @@ Each check job writes its timings on the run's summary page (fetching Mathlib, r
 
 A run that fails for the checker's own reasons (no sandbox, no report, network) reports nothing.
 The proof waits for the next run.
+
+## What a native_decide proof may use
+
+`native_decide` runs a check as compiled code, then adds an axiom saying it passed. Nothing about that
+axiom shows where it came from, or that the code that ran is the code the theorem is about, and Lean
+gives a file several ways to break either: declaring the axiom itself, running a metaprogram, or giving
+a function other compiled code than its definition. The kernel sees none of that.
+
+`SourceGate.lean` reads each uploaded file with Lean's own parser, in the environment it will be built
+in, and goes by the lists at the top of the file:
+
+- **commands:** the ordinary ones. Not `axiom`, `unsafe`, `meta`, `elab`, `#eval`, `run_cmd`,
+  `initialize`, `simproc`, …;
+- **attributes:** the usual ones. Not `implemented_by`, `extern`, `export`, `init` or `csimp`. A
+  `csimp` lemma swaps in other code on the strength of a proof, and that proof can rest on an axiom
+  that never shows among the theorem's own;
+- **options:** the usual ones. Not `compiler.*`, `debug.*` or `interpreter.*`;
+- **syntax:** `notation`, and macros that are only a quotation, so that what they expand to is in view;
+  `local` if another uploaded file imports theirs. Not files with a `module` header;
+- **names:** nothing from Lean's metaprogramming (`Lean.addDecl`, `MetaM`, …);
+- **terms and tactics:** any but those that run code they are given (`run_tac`, `by_elab`, `eval%`, …).
+
+All but the last are lists of what may pass, so a command, attribute or option new to it is refused.
+Terms and tactics are far too many for that: the ones to refuse were found by searching the pinned Lean
+and Mathlib for what evaluates its input (`evalTerm`, `evalExpr`, `evalDecl`). **Search again when
+either release changes.** The rule on names stands behind it: without them, there is nothing harmful
+such a term could be given.
+
+A refused proof gets `native` without a count, and a note naming the file, the line and the reason. If
+an honest proof trips on something harmless, add it to the list, after checking that it can't run code
+while a file is built or change what a definition compiles to.
+
+The tests need only Lean on the path:
+
+```sh
+node --test checker/*.test.mjs
+```
 
 ## Longer checks
 
@@ -115,6 +154,6 @@ the Actions tab if that happens.
 
 ## Not yet
 
-- **Re-running `native_decide` checks** apart from the build, from the kernel-checked definitions
-  alone, so that nothing in the upload's build is trusted.
+- **Re-running `native_decide` checks** from the kernel-checked definitions alone. The longest take
+  hours as native code already, and wouldn't fit in a job a second time.
 - **`--paranoid`** (independent kernels): their binaries aren't in the toolchain download.

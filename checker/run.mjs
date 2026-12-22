@@ -9,6 +9,8 @@
 //   check: if anything is missing, the job fails and the proof waits.
 // - `lake resolve-deps` writes the manifest comparator needs.
 // Both run only our lakefile and the pinned Mathlib, never uploaded code.
+// - for a proof that may use native_decide, its source is read (gate.mjs):
+//   the native_decide tier passes only a proof whose source can't mislead it.
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statfsSync } from 'node:fs';
 import { readClipped } from './clip.mjs';
@@ -20,6 +22,7 @@ import {
 	timed,
 	writeResult
 } from './common.mjs';
+import { sourceGate } from './gate.mjs';
 import { judge } from './judge.mjs';
 import { nativeTier } from './native.mjs';
 
@@ -120,6 +123,15 @@ if (meta.mathlib) {
 	timed(`Mathlib confirmed built (${meta.mathlibImports.length} imported modules)`, t);
 }
 
+// Read the source now, while everything the reading rests on is still ours.
+// Its answer counts only if comparator stops at native_decide's axioms.
+let gate = { ok: false, why: 'its source never mentions native_decide' };
+if (meta.sources.some((s) => /native/.test(readFileSync(`work/${s.path}`, 'utf8')))) {
+	sh('lake', ['build', 'Knights']); // the site library, whose syntax and names it reads with
+	gate = sourceGate(meta.sources);
+	summary(`source for the native_decide tier: ${gate.ok ? 'fine' : gate.why}`);
+}
+
 // A longer check the site owner allowed: one budget for comparator and the
 // native_decide tier together, instead of 3 hours plus up to two (at most
 // MAX_BUDGET_MINUTES, to fit the job's limit). Otherwise the default.
@@ -213,6 +225,7 @@ if (status === 'native') {
 		});
 	else
 		({ status, note, nativeChecks } = nativeTier(config.theorem_names, config.solution_module, {
+			gate,
 			deadline,
 			budget: allowed
 		}));
