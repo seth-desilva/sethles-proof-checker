@@ -15,9 +15,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statfsSync } from 'node:fs';
 import { readClipped } from './clip.mjs';
 import {
-	BUDGET_MINUTES,
+	CHECK_MINUTES,
 	MATHLIB_BASE,
-	MAX_BUDGET_MINUTES,
+	OVER_LIMIT,
 	summary,
 	timed,
 	writeResult
@@ -27,6 +27,10 @@ import { judge } from './judge.mjs';
 import { nativeTier } from './native.mjs';
 
 const meta = JSON.parse(readFileSync('work/meta.json', 'utf8'));
+
+// One limit for everything from here on, the same for every proof.
+const deadline = Date.now() + CHECK_MINUTES * 60_000;
+const minutesLeft = () => (deadline - Date.now()) / 60_000;
 
 function sh(cmd, args) {
 	console.log(`$ ${cmd} ${args.join(' ')}`);
@@ -128,24 +132,16 @@ if (meta.mathlib) {
 let gate = { ok: false, why: 'its source never mentions native_decide' };
 if (meta.sources.some((s) => /native/.test(readFileSync(`work/${s.path}`, 'utf8')))) {
 	sh('lake', ['build', 'Knights']); // the site library, whose syntax and names it reads with
-	gate = await sourceGate(meta.sources);
+	gate = await sourceGate(meta.sources, minutesLeft);
 	summary(`source for the native_decide tier: ${gate.ok ? 'fine' : gate.why}`);
 }
-
-// A longer check the site owner allowed: one budget for comparator and the
-// native_decide tier together, instead of 3 hours plus up to two (at most
-// MAX_BUDGET_MINUTES, to fit the job's limit). Otherwise the default.
-const allowed = meta.budgetMinutes ? Math.min(meta.budgetMinutes, MAX_BUDGET_MINUTES) : null;
-const budget = allowed ?? BUDGET_MINUTES;
-const deadline = allowed ? Date.now() + allowed * 60_000 : null;
 
 // The check itself. Its JSON report goes to a file: it holds the whole output
 // of every step (the upload's build log, for one), which for a big proof is
 // more than one JavaScript string can hold. readClipped shortens it.
 t = Date.now();
-console.log(
-	`$ lake comparator --json (budget ${budget} minutes${allowed ? ', for all of the check' : ''})`
-);
+const left = Math.max(0.1, minutesLeft()).toFixed(1);
+console.log(`$ lake comparator --json (${left} of the check's ${CHECK_MINUTES} minutes left)`);
 console.log(`at the start: ${resources()}`);
 const REPORT = 'comparator-report.json';
 const reportFile = openSync(REPORT, 'w');
@@ -153,7 +149,7 @@ const minutes = () => Math.round((Date.now() - t) / 60_000);
 const watch = setInterval(() => console.log(`after ${minutes()} min: ${resources()}`), 5 * 60_000);
 // Its own process group (detached), so the backstop can stop `timeout` and
 // lake together. Comparator's sandboxes (bubblewrap) die with lake.
-const comparator = spawn('timeout', ['--kill-after=60', `${budget}m`, 'lake', 'comparator', '--json'], {
+const comparator = spawn('timeout', ['--kill-after=60', `${left}m`, 'lake', 'comparator', '--json'], {
 	cwd: 'work',
 	env: { ...process.env, LEAN_NUM_THREADS: '4' },
 	stdio: ['ignore', reportFile, 'inherit'],
@@ -194,9 +190,9 @@ function verdict() {
 			status: 'error',
 			note: `it needed more memory than the server has, so its check was stopped (${outOfMemory})`
 		};
-	// 137 before the budget ran out: killed, but not by `timeout` (the
+	// 137 before the time ran out: killed, but not by `timeout` (the
 	// kernel's out-of-memory killer, most likely).
-	if (status0 === 137 && Date.now() - t < budget * 60_000)
+	if (status0 === 137 && Date.now() < deadline)
 		return {
 			status: 'error',
 			note: `its check was killed after ${minutes()} minutes, most likely for lack of memory`
@@ -210,24 +206,23 @@ function verdict() {
 	// step's error output is).
 	const text = report.text;
 	console.log(text.length <= 200_000 ? text : `${text.slice(0, 100_000)}\n…\n${text.slice(-100_000)}`);
-	return judge(status0, text, budget);
+	return judge(status0, text);
 }
 let { status, note } = verdict();
 // Stopped only on native_decide's axioms: the native_decide tier (native.mjs),
-// with what is left of an allowed budget.
+// in the time that is left.
 let nativeChecks = null;
 if (status === 'native') {
 	const config = JSON.parse(readFileSync('work/comparator.json', 'utf8'));
-	if (deadline && deadline - Date.now() < 60_000)
+	if (minutesLeft() < 1)
 		({ status, note } = {
 			status: 'timeout',
-			note: `over the ${allowed}-minute budget: comparator used it all, leaving none for its native_decide checks`
+			note: `${OVER_LIMIT}: comparator left no time for the native_decide tier`
 		});
 	else
 		({ status, note, nativeChecks } = nativeTier(config.theorem_names, config.solution_module, {
 			gate,
-			deadline,
-			budget: allowed
+			minutesLeft
 		}));
 }
 writeResult({
@@ -235,8 +230,7 @@ writeResult({
 	sha256: meta.sha256,
 	status,
 	nativeChecks,
-	note,
-	budgetMinutes: meta.budgetMinutes ?? null
+	note
 });
 const firstLine = (note ?? '').split('\n')[0].slice(0, 200);
 summary(`proof #${meta.number}: ${status}${firstLine ? ` (${firstLine})` : ''}`);

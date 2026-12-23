@@ -17,22 +17,23 @@ name: check proofs
 
 # Started by the site (its checker-dispatch.ts calls workflow_dispatch) with
 # `proof`: a run that checks only that proof, titled "check proof #N", in its
-# own concurrency group, so a slow proof holds up no other. The site keeps a
-# few going at once for proofs with the default budget, smallest file first,
-# and starts the next as each result arrives; a proof the site owner allowed
-# a longer check (pending.json's budgetMinutes) gets its run at once. The
-# site's "stop the check" cancels a proof's run by its title.
+# own concurrency group. The site keeps a few going at once, smallest file
+# first, and starts the next as each result arrives. Its "stop the check"
+# cancels a proof's run by its title.
+#
+# Every proof gets the same time: up to 5½ hours (CHECK_MINUTES in
+# checker/common.mjs).
 #
 # Without `proof` (the schedule here, or by hand): a shared run of the
-# waiting proofs with the default budget, only while the site isn't starting
-# runs itself (pending.json's siteStarts). A fallback in case those starts stop.
+# waiting proofs, only while the site isn't starting runs itself
+# (pending.json's siteStarts). A fallback in case those starts stop.
 on:
   schedule:
     - cron: '23 */6 * * *'
   workflow_dispatch:
     inputs:
       proof:
-        description: 'Check only this proof (its number), with the budget the site allows it'
+        description: 'Check only this proof (its number)'
         type: string
         required: false
 

@@ -20,11 +20,8 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { summary, timed } from './common.mjs';
+import { OVER_LIMIT, summary, timed } from './common.mjs';
 import { leanPrefix, out, sandboxed } from './sandbox.mjs';
-
-/** The export and the kernel replay, each. */
-export const NATIVE_MINUTES = 60;
 
 const AUDIT = new URL('./NativeAudit.lean', import.meta.url).pathname;
 
@@ -34,17 +31,15 @@ const AUDIT = new URL('./NativeAudit.lean', import.meta.url).pathname;
  *
  * `gate` is what reading its source said: { ok: true } or { ok: false, why }.
  *
- * Each step gets NATIVE_MINUTES, or for a proof the site owner allowed a
- * longer check, whatever is left before `deadline` (ms) of its `budget`
- * (minutes, for all of the check).
+ * `minutesLeft()` is what remains of the check's one time limit (run.mjs).
  */
-export function nativeTier(theorems, solutionModule, { gate, deadline = null, budget = null }) {
-	const minutes = () =>
-		deadline ? Math.max(1, Math.floor((deadline - Date.now()) / 60_000)) : NATIVE_MINUTES;
-	const tooSlow = (what) =>
-		deadline
-			? `${what} ran past the ${budget}-minute budget`
-			: `${what} took over ${NATIVE_MINUTES} minutes`;
+export function nativeTier(theorems, solutionModule, { gate, minutesLeft }) {
+	const minutes = () => Math.max(1, minutesLeft()).toFixed(1);
+	const tooSlow = (doing) => ({
+		status: 'timeout',
+		nativeChecks: null,
+		note: `${OVER_LIMIT}, in the native_decide tier (${doing})`
+	});
 	// 1. The source.
 	if (!gate.ok)
 		return {
@@ -70,8 +65,7 @@ export function nativeTier(theorems, solutionModule, { gate, deadline = null, bu
 		minutes: minutes()
 	});
 	timed('native_decide tier: export', t);
-	if (exp.status === 124 || exp.status === 137)
-		return { status: 'timeout', nativeChecks: null, note: tooSlow('exporting it') };
+	if (exp.status === 124 || exp.status === 137) return tooSlow('exporting it');
 	if (exp.status !== 0 || !existsSync(exportFile))
 		throw new Error(`the export failed (${exp.status}): ${exp.stderr.slice(-2000)}`);
 
@@ -106,8 +100,7 @@ export function nativeTier(theorems, solutionModule, { gate, deadline = null, bu
 		minutes: minutes()
 	});
 	timed('native_decide tier: kernel replay', t);
-	if (kernel.status === 124 || kernel.status === 137)
-		return { status: 'timeout', nativeChecks: null, note: tooSlow('the kernel replay') };
+	if (kernel.status === 124 || kernel.status === 137) return tooSlow('replaying it in the kernel');
 	if (kernel.status !== 0)
 		return {
 			status: 'rejected',

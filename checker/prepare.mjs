@@ -430,12 +430,6 @@ if (!proof) {
 	output('ready', 'false');
 	process.exit(0);
 }
-// A longer check the site owner allowed (minutes, for all of it), or null:
-// the default. Sent back with the result, which the site records only if
-// the proof still has this budget.
-const budgetMinutes =
-	Number.isInteger(proof.budgetMinutes) && proof.budgetMinutes > 0 ? proof.budgetMinutes : null;
-if (budgetMinutes) console.log(`proof #${proof.number}: allowed ${budgetMinutes} minutes in all`);
 const library = await get('/knights/library/source.json');
 if (library.toolchain !== TOOLCHAIN)
 	throw new Error(`the site library needs ${library.toolchain}; this checker has ${TOOLCHAIN}`);
@@ -491,8 +485,7 @@ try {
 			modules: modules.map((m) => m.module),
 			// For the native_decide tier's reading of the source (gate.mjs).
 			sources: modules.map((m) => ({ module: m.module, path: `upload/${m.path}` })),
-			precompiled: [...native].sort(),
-			budgetMinutes
+			precompiled: [...native].sort()
 		}) + '\n'
 	);
 	console.log(
@@ -507,8 +500,7 @@ try {
 		sha256,
 		status: 'error',
 		nativeChecks: null,
-		note: err.message,
-		budgetMinutes
+		note: err.message
 	});
 	output('ready', 'false');
 }

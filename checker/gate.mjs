@@ -9,9 +9,6 @@ import { leanPrefix, out, sandboxed } from './sandbox.mjs';
 
 export const GATE = new URL('./SourceGate.lean', import.meta.url).pathname;
 
-/** Reading 60 MB of source takes about 3 minutes; past this in all, it isn't waited for. */
-const GATE_MINUTES = 10;
-
 /** The gate's answer: the last line it prints. Null if it gave none. */
 export function readAnswer(stdout) {
 	try {
@@ -51,11 +48,13 @@ export async function readModules(modules, run) {
 /**
  * Read the project in work/: { ok: true }, or { ok: false, why }, a clause
  * about the upload ("Search/Table.lean uses the attribute …"). No answer
- * (too slow, a crash) is a refusal too: nothing passes unread.
+ * (too slow, a crash) is a refusal too: nothing passes unread. Reading 60 MB
+ * of source takes about 3 minutes.
  *
  * @param {{ module: string, path: string }[]} sources the upload's modules, paths from work/
+ * @param {() => number} minutesLeft what remains of the check's one time limit (run.mjs)
  */
-export async function sourceGate(sources) {
+export async function sourceGate(sources, minutesLeft) {
 	const t = Date.now();
 	const project = resolve('work');
 	const prefix = leanPrefix();
@@ -71,11 +70,10 @@ export async function sourceGate(sources) {
 		sources.map((s) => ({ ...s, path: join(project, s.path) })),
 		async (command, input) => {
 			writeFileSync(spec, JSON.stringify(input));
-			const left = GATE_MINUTES - (Date.now() - t) / 60_000;
 			r = sandboxed(join(prefix, 'bin', 'lean'), ['--run', GATE, command, spec], {
 				readable: [project, prefix, spec, GATE],
 				env,
-				minutes: Math.max(0.1, left).toFixed(1)
+				minutes: Math.max(0.1, minutesLeft()).toFixed(1)
 			});
 			return readAnswer(r.stdout);
 		}
@@ -91,7 +89,7 @@ export async function sourceGate(sources) {
 		ok: false,
 		why:
 			r.status === 124 || r.status === 137
-				? `its source took over ${GATE_MINUTES} minutes to read`
+				? 'its source took too long to read'
 				: "its source couldn't be read by the checker"
 	};
 }

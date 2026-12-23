@@ -43,19 +43,16 @@ export function timed(label, startMs) {
 export const STANDARD_AXIOMS = ['propext', 'Quot.sound', 'Classical.choice'];
 
 /**
- * Minutes comparator may take on a proof before it counts as too slow. The
- * native_decide tier adds up to two hours more (native.mjs); with setup, it
- * all fits in the job's limit in check.yml (GitHub's own is 6 hours).
+ * The one time limit, the same for every proof: how many minutes run.mjs may
+ * take in all (reading the source, comparator, the native_decide tier). GitHub
+ * stops a job at 6 hours, what comes before run.mjs included, which took under
+ * 5 minutes in the first 200 runs. So 5½ hours fits, inside the job's own
+ * limit (check-one.yml).
  */
-export const BUDGET_MINUTES = 180;
+export const CHECK_MINUTES = 330;
 
-/**
- * The most the site owner can allow one proof, for all of its check
- * (comparator and the native_decide tier together): 5½ hours, which with
- * setup fits the job's 355 minutes in check-one.yml (GitHub stops jobs at 6
- * hours). The site offers 4, 5 and 5½ hours.
- */
-export const MAX_BUDGET_MINUTES = 330;
+/** That limit, as a too slow proof's note names it. */
+export const OVER_LIMIT = 'over the 5½-hour limit';
 
 /** What did the checking, for the site's records. */
 export const CHECKER = `proof-checker ${(process.env.GITHUB_SHA ?? 'local').slice(0, 7)}, ${TOOLCHAIN.split(':')[1]}`;

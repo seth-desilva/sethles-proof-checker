@@ -1,6 +1,7 @@
 // What a `lake comparator --json` run says about a proof: { status, note }.
 // Throws when the run says nothing about the proof (the checker's own
 // trouble: no sandbox, no report), so the job fails and the proof waits.
+import { OVER_LIMIT } from './common.mjs';
 
 const clip = (t, n = 700) => (t.length > n ? t.slice(0, n) + '…' : t);
 const tail = (t, n = 700) => (t.length > n ? '…' + t.slice(-n) : t);
@@ -91,11 +92,9 @@ function unfinished(doing, { kind, detail }) {
 /**
  * @param {number | null} exitCode comparator's, through `timeout` (124/137: killed)
  * @param {string} stdout its JSON report
- * @param {number} budgetMinutes
  */
-export function judge(exitCode, stdout, budgetMinutes) {
-	if (exitCode === 124 || exitCode === 137)
-		return { status: 'timeout', note: `over the ${budgetMinutes}-minute budget` };
+export function judge(exitCode, stdout) {
+	if (exitCode === 124 || exitCode === 137) return { status: 'timeout', note: OVER_LIMIT };
 	let report;
 	try {
 		report = JSON.parse(stdout);
