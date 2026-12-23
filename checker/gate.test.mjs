@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { promisify } from 'node:util';
-import { GATE, readAnswer } from './gate.mjs';
+import { GATE, readAnswer, readModules } from './gate.mjs';
 
 const run = promisify(execFile);
 const dir = mkdtempSync(join(tmpdir(), 'gate-'));
@@ -24,10 +24,12 @@ async function gate(files) {
 		writeFileSync(path, text);
 		return { module, path };
 	});
-	const spec = join(dir, `${id}.json`);
-	writeFileSync(spec, JSON.stringify({ modules }));
-	const { stdout } = await run('lean', ['--run', GATE, spec]);
-	return readAnswer(stdout);
+	return readModules(modules, async (command, input) => {
+		const spec = join(dir, `${id}.json`);
+		writeFileSync(spec, JSON.stringify(input));
+		const { stdout } = await run('lean', ['--run', GATE, command, spec]);
+		return readAnswer(stdout);
+	});
 }
 
 const passes = (name, files) =>
@@ -43,6 +45,18 @@ const refuses = (name, files, why) =>
 	});
 
 describe('ordinary proofs pass', { concurrency: 4 }, () => {
+	// Each set of imports is read by a process of its own; one that uses another's
+	// definitions still knows their names (Tools.next), and `open` finds the namespace.
+	passes('files that import different things', {
+		Base: 'import Std.Data.HashSet\ndef base (n : Nat) : Nat := n + 1\n',
+		Other: 'import Std.Data.HashMap\ndef other (n : Nat) : Nat := n + 2\n',
+		Solution: 'import Base\nimport Other\ntheorem t : base 1 = other 0 := by native_decide\n'
+	});
+	passes('names from a file that imports something else', {
+		Tools: 'import Std.Data.HashSet\nnamespace «My tools»\ndef next (n : Nat) : Nat := n + 1\nend «My tools»\n',
+		Solution:
+			'import Tools\nimport Std.Data.HashMap\nopen «My tools» (next)\ntheorem t : next 1 = 2 := by native_decide\n'
+	});
 	passes(
 		'definitions, theorems, namespaces, options and the usual attributes',
 		`import Std

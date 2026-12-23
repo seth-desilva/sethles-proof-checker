@@ -9,7 +9,7 @@ import { leanPrefix, out, sandboxed } from './sandbox.mjs';
 
 export const GATE = new URL('./SourceGate.lean', import.meta.url).pathname;
 
-/** Reading 60 MB of source takes about 3 minutes; past this, it isn't waited for. */
+/** Reading 60 MB of source takes about 3 minutes; past this in all, it isn't waited for. */
 const GATE_MINUTES = 10;
 
 /** The gate's answer: the last line it prints. Null if it gave none. */
@@ -23,33 +23,64 @@ export function readAnswer(stdout) {
 }
 
 /**
+ * Read an upload's modules (paths absolute): SourceGate.lean sorts them into
+ * parts, and then each part is read by a Lean process of its own, given what
+ * the modules it uses declare. Its last answer: { ok: true }, or a refusal, or
+ * null as soon as a step gives none.
+ *
+ * @param {{ module: string, path: string }[]} modules
+ * @param {(command: 'plan' | 'read', input: object) => Promise<object | null>} run one step's answer
+ */
+export async function readModules(modules, run) {
+	const plan = await run('plan', { modules });
+	if (!plan?.ok) return plan;
+	const declared = {};
+	for (const part of plan.parts) {
+		const uses = new Set(part.modules.flatMap((m) => m.uses));
+		const answer = await run('read', {
+			...part,
+			declared: Object.fromEntries(Object.entries(declared).filter(([m]) => uses.has(m)))
+		});
+		if (!answer?.ok) return answer;
+		Object.assign(declared, answer.declared);
+	}
+	// Every module was in a part.
+	return modules.every((m) => m.module in declared) ? { ok: true } : null;
+}
+
+/**
  * Read the project in work/: { ok: true }, or { ok: false, why }, a clause
  * about the upload ("Search/Table.lean uses the attribute …"). No answer
  * (too slow, a crash) is a refusal too: nothing passes unread.
  *
  * @param {{ module: string, path: string }[]} sources the upload's modules, paths from work/
  */
-export function sourceGate(sources) {
+export async function sourceGate(sources) {
 	const t = Date.now();
 	const project = resolve('work');
 	const prefix = leanPrefix();
 	const dir = resolve('native');
 	mkdirSync(dir, { recursive: true });
 	const spec = join(dir, 'gate.json');
-	writeFileSync(
-		spec,
-		JSON.stringify({ modules: sources.map((s) => ({ ...s, path: join(project, s.path) })) })
+	const env = {
+		PATH: `${prefix}/bin:/usr/bin:/bin`,
+		LEAN_PATH: out('lake', ['env', 'printenv', 'LEAN_PATH'])
+	};
+	let r;
+	const answer = await readModules(
+		sources.map((s) => ({ ...s, path: join(project, s.path) })),
+		async (command, input) => {
+			writeFileSync(spec, JSON.stringify(input));
+			const left = GATE_MINUTES - (Date.now() - t) / 60_000;
+			r = sandboxed(join(prefix, 'bin', 'lean'), ['--run', GATE, command, spec], {
+				readable: [project, prefix, spec, GATE],
+				env,
+				minutes: Math.max(0.1, left).toFixed(1)
+			});
+			return readAnswer(r.stdout);
+		}
 	);
-	const r = sandboxed(join(prefix, 'bin', 'lean'), ['--run', GATE, spec], {
-		readable: [project, prefix, spec, GATE],
-		env: {
-			PATH: `${prefix}/bin:/usr/bin:/bin`,
-			LEAN_PATH: out('lake', ['env', 'printenv', 'LEAN_PATH'])
-		},
-		minutes: GATE_MINUTES
-	});
 	timed('source read for the native_decide tier', t);
-	const answer = readAnswer(r.stdout);
 	if (answer?.ok) return { ok: true };
 	if (answer) {
 		const path = sources.find((s) => s.module === answer.module)?.path ?? String(answer.module);

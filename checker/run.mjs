@@ -128,7 +128,7 @@ if (meta.mathlib) {
 let gate = { ok: false, why: 'its source never mentions native_decide' };
 if (meta.sources.some((s) => /native/.test(readFileSync(`work/${s.path}`, 'utf8')))) {
 	sh('lake', ['build', 'Knights']); // the site library, whose syntax and names it reads with
-	gate = sourceGate(meta.sources);
+	gate = await sourceGate(meta.sources);
 	summary(`source for the native_decide tier: ${gate.ok ? 'fine' : gate.why}`);
 }
 

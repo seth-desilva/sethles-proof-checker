@@ -109,6 +109,10 @@ and Mathlib for what evaluates its input (`evalTerm`, `evalExpr`, `evalDecl`). *
 either release changes.** The rule on names stands behind it: without them, there is nothing harmful
 such a term could be given.
 
+Files that bring in the same modules from outside the upload are read by one Lean process, and each further
+set of modules gets a process of its own (`gate.mjs`). In one process, Lean would copy all of Mathlib into
+memory again for every set after the first: 17 GB for one upload whose files import different things.
+
 A refused proof gets `native` without a count, and a note naming the file, the line and the reason. If
 an honest proof trips on something harmless, add it to the list, after checking that it can't run code
 while a file is built or change what a definition compiles to.

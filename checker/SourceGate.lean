@@ -1,7 +1,8 @@
 /-
 Whether a proof's `native_decide` checks can be trusted to the compiler, from its source alone.
 
-  lean --run checker/SourceGate.lean SPEC
+  lean --run checker/SourceGate.lean plan SPEC
+  lean --run checker/SourceGate.lean read PART
 
 `native_decide` runs `decide p` as compiled code and, if that says `true`, adds an axiom saying so.
 Such an axiom is a plain statement: nothing about it shows where it came from, or that the code that
@@ -25,9 +26,16 @@ they are given in the pinned Lean and Mathlib, to be looked over again when eith
 Reading with Lean's parser, in the environment each file is built in, means comments, strings and odd
 names can't hide anything: this sees what Lean will see. A file that can't be followed is refused too.
 
-SPEC is JSON: {"modules": [{"module": "A.B", "path": "…/A/B.lean"}, …]}, the upload's modules. The
-answer is the last line of the output: {"ok": true}, or {"ok": false, "module": …, "line": …,
-"why": …}. LEAN_PATH must hold the site library, and Mathlib if the upload uses it.
+SPEC is JSON: {"modules": [{"module": "A.B", "path": "…/A/B.lean"}, …]}, the upload's modules.
+`plan` reads what they import and answers {"ok": true, "parts": [PART, …]}: the modules sorted into
+parts, each read in one environment, in an order where every module comes after those it imports.
+`read` reads one part, given with "declared", what the modules it uses declare, and answers
+{"ok": true, "declared": …} with what its own do (gate.mjs runs them all). Either can answer
+{"ok": false, "module": …, "line": …, "why": …}. The answer is the last line of the output.
+
+A process of its own for each part: Lean maps a library's files into memory once, and copies them
+there for every further environment in the same process, several GB with all of Mathlib.
+LEAN_PATH must hold the site library, and Mathlib if the upload uses it.
 -/
 import Lean
 
@@ -376,11 +384,11 @@ structure Source where
   imports : Array Import := #[]
 
 /-- The modules in an order where each comes after those it imports. -/
-partial def inOrder (byName : NameMap (Source × α)) (m : Name) (done : Array Name × NameSet) :
+partial def inOrder (byName : NameMap Source) (m : Name) (done : Array Name × NameSet) :
     Array Name × NameSet :=
   let (order, seen) := done
   match byName.find? m with
-  | some (s, _) =>
+  | some s =>
     if seen.contains m then done else
     let (order, seen) := s.imports.foldl (init := (order, seen.insert m)) fun done i =>
       inOrder byName i.module done
@@ -391,42 +399,87 @@ def answer (fields : List (String × Json)) : IO UInt32 := do
   IO.println (Json.mkObj fields).compress
   return 0
 
-unsafe def main (args : List String) : IO UInt32 := do
-  let [spec] := args | do
-    IO.eprintln "usage: SourceGate SPEC"
-    return 2
-  -- Mathlib's syntax is set up by its own initializers; the upload's modules are never imported.
-  enableInitializersExecution
-  initSearchPath (← findSysroot)
-  let spec ← IO.ofExcept (Json.parse (← IO.FS.readFile spec))
-  let modules ← IO.ofExcept (spec.getObjVal? "modules" >>= Json.getArr?)
-  let sources ← modules.mapM fun m => IO.ofExcept do
-    return { module := (← m.getObjValAs? String "module").toName, path := ← m.getObjValAs? String "path" : Source }
-  let refused (s : Source) (line : Nat) (why : String) :=
-    answer [("ok", false), ("module", toString s.module), ("line", line), ("why", why)]
+def refused (module : Name) (line : Nat) (why : String) : IO UInt32 :=
+  answer [("ok", false), ("module", toString module), ("line", line), ("why", why)]
 
-  -- The headers: what each module imports, from the upload and from outside it.
-  let mut byName : NameMap (Source × InputContext × ModuleParserState) := {}
-  for s in sources do
-    let ictx := mkInputContext (← IO.FS.readFile s.path) s.path
-    let (header, pstate, messages) ← parseHeader ictx
-    if messages.hasErrors then return ← refused s 1 "its imports couldn't be read by Lean's parser"
+/-- A name as JSON, part by part, so that it reads back as the same one whatever is in it. -/
+def nameToJson (n : Name) : Json :=
+  .arr <| n.components.toArray.map fun
+    | .str _ s => .str s
+    | .num _ i => toJson i
+    | .anonymous => .null
+
+def nameOfJson (j : Json) : Except String Name := do
+  (← j.getArr?).foldlM (init := .anonymous) fun n part => match part with
+    | .str s => return n.str s
+    | _ => return n.num (← part.getNat?)
+
+/-- What reading a module takes. -/
+structure Needs where
+  /-- What it imports from outside the upload, directly or through the upload's other modules. -/
+  outside : Array Name
+  /-- Those other modules. -/
+  uses : Array Name
+  /-- The number of its environment. -/
+  env : Nat
+
+/--
+The modules of `order`, where each comes after those it imports, in an order where that still holds
+but which stays with one environment for as long as it can.
+-/
+partial def grouped (order : Array Name) (needs : NameMap Needs) : Array Name :=
+  go order {} none #[]
+where
+  go (todo : Array Name) (done : NameSet) (env : Option Nat) (out : Array Name) : Array Name :=
+    if h : 0 < todo.size then
+      let next := (todo.find? fun m => match needs.find? m with
+        | some n => some n.env == env && n.uses.all done.contains
+        | none => false).getD todo[0]
+      go (todo.erase next) (done.insert next) ((needs.find? next).map (·.env)) (out.push next)
+    else out
+
+/--
+Every module that importing these brings in, as one text. An environment is what the modules in it
+make it, however a file lists them (all of Mathlib, or that and one of its files): with the same text,
+it is the same. Nothing of them is set up or run here, and they don't stay in memory.
+-/
+unsafe def broughtIn (imports : Array Name) : IO String :=
+  withImportModules (imports.map ({ module := · })) {} fun env => do
+    let names := env.header.moduleNames.qsort Name.quickLt
+    -- Copied into the text: the names themselves go with the environment.
+    return names.foldl (init := "\n") fun text n => text ++ toString n ++ "\n"
+
+/-- Read what the modules import, and sort them into parts. -/
+unsafe def plan (spec : Json) : IO UInt32 := do
+  let modules ← IO.ofExcept (spec.getObjVal? "modules" >>= Json.getArr?)
+  let mut byName : NameMap Source := {}
+  let mut sources := #[]
+  for m in modules do
+    let s : Source ← IO.ofExcept do
+      return { module := (← m.getObjValAs? String "module").toName, path := ← m.getObjValAs? String "path" }
+    let (header, _, messages) ← parseHeader (mkInputContext (← IO.FS.readFile s.path) s.path)
+    if messages.hasErrors then
+      return ← refused s.module 1 "its imports couldn't be read by Lean's parser"
     -- A `module` file passes on only some of what it imports, which this doesn't follow.
-    if HeaderSyntax.isModule header then return ← refused s 1 "uses Lean's module system (`module`)"
-    byName := byName.insert s.module ({ s with imports := headerToImports header }, ictx, pstate)
+    if HeaderSyntax.isModule header then
+      return ← refused s.module 1 "uses Lean's module system (`module`)"
+    let s := { s with imports := headerToImports header }
+    byName := byName.insert s.module s
+    sources := sources.push s
   let mut imported : NameSet := {}
-  for (_, s, _) in byName do
+  for s in sources do
     for i in s.imports do
       if byName.contains i.module then imported := imported.insert i.module
 
-  let mut environments : Std.HashMap (Array Name) Environment := {}
-  let mut declared : NameMap (Array Name) := {}
+  let mut environments : Std.HashMap String Nat := {}
+  let mut listed : Std.HashMap (Array Name) Nat := {}
+  let mut needs : NameMap Needs := {}
   let (order, _) := sources.foldl (init := (#[], {})) fun done s => inOrder byName s.module done
   for m in order do
-    let some (s, ictx, pstate) := byName.find? m | continue
+    let some s := byName.find? m | continue
     -- Everything it imports, directly or through the upload's other modules.
-    let mut outside : Array Import := #[]
-    let mut uploaded : Array Name := #[]
+    let mut outside : Array Name := #[]
+    let mut uses : Array Name := #[]
     let mut todo := s.imports.toList
     let mut seen : NameSet := {}
     while !todo.isEmpty do
@@ -435,27 +488,79 @@ unsafe def main (args : List String) : IO UInt32 := do
       if seen.contains i.module then continue
       seen := seen.insert i.module
       match byName.find? i.module with
-      | some (m, _) =>
-        uploaded := uploaded.push i.module
+      | some m =>
+        uses := uses.push i.module
         todo := m.imports.toList ++ todo
-      | none => outside := outside.push { module := i.module }
-    let key := outside.map (·.module)
-    let base ← match environments[key]? with
-      | some e => pure e
-      | none => importModules outside {} (leakEnv := true) (loadExts := true)
-    environments := environments.insert key base
-    let ctx : SourceGate.Context :=
-      { file := s.path, fileMap := ictx.fileMap, imported := imported.contains s.module, base }
+      | none => outside := outside.push i.module
+    let mut env := environments.size
+    match listed[outside]? with
+    | some e => env := e
+    | none =>
+      let all ← broughtIn outside
+      env := environments[all]?.getD env
+      environments := environments.insert all env
+      listed := listed.insert outside env
+    needs := needs.insert m { outside, uses, env }
+
+  let mut parts : Array (Nat × Array Name × Array Json) := #[]
+  for m in grouped order needs do
+    let some s := byName.find? m | continue
+    let some n := needs.find? m | continue
+    let file := Json.mkObj [("module", toString m), ("path", s.path),
+      ("imported", imported.contains m), ("uses", .arr (n.uses.map (toJson <| toString ·)))]
+    match parts.back? with
+    | some (env, imports, files) =>
+      if env == n.env then parts := parts.pop.push (env, imports, files.push file)
+      else parts := parts.push (n.env, n.outside, #[file])
+    | none => parts := parts.push (n.env, n.outside, #[file])
+  answer [("ok", true), ("parts", .arr <| parts.map fun (_, imports, files) =>
+    Json.mkObj [("imports", .arr (imports.map nameToJson)), ("modules", .arr files)])]
+
+/-- Read the modules of one part. -/
+unsafe def readPart (part : Json) : IO UInt32 := do
+  let imports ← IO.ofExcept do (← (← part.getObjVal? "imports").getArr?).mapM nameOfJson
+  let modules ← IO.ofExcept (part.getObjVal? "modules" >>= Json.getArr?)
+  let before ← IO.ofExcept (part.getObjVal? "declared")
+  -- Mathlib's syntax is set up by its own initializers; the upload's modules are never imported.
+  enableInitializersExecution
+  let base ← importModules (imports.map ({ module := · })) {} (leakEnv := true) (loadExts := true)
+  let mut declared : Std.HashMap String (Array Name) := {}
+  for m in modules do
+    let (name, path, imported, uses) ← IO.ofExcept do
+      return (← m.getObjValAs? String "module", ← m.getObjValAs? String "path",
+        ← m.getObjValAs? Bool "imported", ← m.getObjValAs? (Array String) "uses")
+    -- What the modules it uses declare: read just now, or in an earlier part. Never left out quietly.
+    let mut known : Array Name := #[]
+    for u in uses do
+      known := known ++ (← match declared[u]? with
+        | some names => pure names
+        | none => IO.ofExcept do (← (← before.getObjVal? u).getArr?).mapM nameOfJson)
+    let ictx := mkInputContext (← IO.FS.readFile path) path
+    let (_, pstate, _) ← parseHeader ictx
+    let ctx : SourceGate.Context := { file := path, fileMap := ictx.fileMap, imported, base }
     -- As `lake` builds it, but one thing at a time.
     let options := Elab.async.set {} false
     let state : SourceGate.State :=
-      { cmd := Command.mkState (base.setMainModule s.module) {} options }
+      { cmd := Command.mkState (base.setMainModule name.toName) {} options }
     let act : SourceGate.M Unit := do
-      for m in uploaded do
-        for n in declared.getD m #[] do declare n
+      for n in known do declare n
       modify fun st => { st with declared := #[] }
       readFile ictx pstate
     match ← ((act.run ctx).run state).run with
-    | .error r => return ← refused s (ictx.fileMap.toPosition (r.pos?.getD 0)).line r.why
-    | .ok (_, st) => declared := declared.insert s.module st.declared
-  answer [("ok", true)]
+    | .error r => return ← refused name.toName (ictx.fileMap.toPosition (r.pos?.getD 0)).line r.why
+    | .ok (_, st) => declared := declared.insert name st.declared
+  answer [("ok", true), ("declared", Json.mkObj <| declared.toList.map fun (m, names) =>
+    (m, .arr (names.map nameToJson)))]
+
+unsafe def main (args : List String) : IO UInt32 := do
+  let [command, file] := args | do
+    IO.eprintln "usage: SourceGate (plan SPEC | read PART)"
+    return 2
+  initSearchPath (← findSysroot)
+  let input ← IO.ofExcept (Json.parse (← IO.FS.readFile file))
+  match command with
+  | "plan" => plan input
+  | "read" => readPart input
+  | _ =>
+    IO.eprintln s!"no command {command}"
+    return 2
