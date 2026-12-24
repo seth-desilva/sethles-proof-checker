@@ -48,9 +48,19 @@ jobs:
       - name: Unpack the upload into a project
         id: prepare
         run: node checker/prepare.mjs
-      - name: Make room for Mathlib
+      # Taking out what comes installed on the runner took a minute or two of every
+      # check, for room no check needs: 76 GB stayed free, and nearly all used 1 of
+      # them (the most was 28). So that is done only on a runner with less than 45 GB
+      # free, before Mathlib and the 16 GB of swap below are on it.
+      - name: Make room for Mathlib if there is little
         if: steps.prepare.outputs.mathlib == 'true'
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: |
+          free=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          echo "$free GB free"
+          if [ "$free" -lt 45 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
       - name: Restore the built Mathlib
         if: steps.prepare.outputs.mathlib == 'true'
         uses: actions/cache/restore@v4
